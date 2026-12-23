@@ -1,7 +1,24 @@
 'use client';
 
-import { useState, Fragment } from 'react';
-import { Plus, Search, Play, Copy, Trash2, GripVertical, ChevronDown, ChevronRight, Code2 } from 'lucide-react';
+import { useMemo, useState, useEffect } from 'react';
+import {
+  Plus,
+  Search,
+  Play,
+  ChevronDown,
+  ChevronRight,
+  GripVertical,
+  Trash2,
+  Loader2,
+  Pencil,
+  Copy,
+  Power,
+} from 'lucide-react';
+import { toast } from 'sonner';
+
+import { EmptyState, ErrorState, LoadingState } from '@/components/data-state';
+import { DataPagination } from '@/components/data-pagination';
+import { useConfirm } from '@/components/confirm-provider';
 import { PageHeader } from '@/components/page-header';
 import { StatusBadge } from '@/components/status-badge';
 import { Button } from '@/components/ui/button';
@@ -11,258 +28,1382 @@ import {
   DialogContent,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from '@/components/ui/dialog';
+import { useProjects } from '@/components/project-provider';
+import { useApi } from '@/hooks/use-api';
+import { useCapability } from '@/lib/capability';
+import { readUrlParams, writeUrlParams } from '@/hooks/use-url-filters';
+import { apiRequest, type Paginated } from '@/lib/api';
+import { formatRelative, runStatusMap } from '@/lib/format';
+import type {
+  ApiDefinition,
+  AstStep,
+  DataSet,
+  Environment,
+  HttpMethod,
+  TestCase,
+} from '@/lib/types';
 
-interface TestCase {
-  id: number;
-  name: string;
-  module: string;
-  steps: number;
-  priority: 'P0' | 'P1' | 'P2' | 'P3';
-  status: 'active' | 'disabled';
-  lastRun: string;
-  passRate: string;
-  tags: string[];
-  dataDriven: boolean;
-}
-
-const testCases: TestCase[] = [
-  { id: 1, name: '用户登录-正常流程', module: '认证模块', steps: 3, priority: 'P0', status: 'active', lastRun: '10分钟前', passRate: '100%', tags: ['冒烟'], dataDriven: false },
-  { id: 2, name: '用户登录-密码错误', module: '认证模块', steps: 2, priority: 'P1', status: 'active', lastRun: '10分钟前', passRate: '100%', tags: ['异常'], dataDriven: true },
-  { id: 3, name: '创建订单-完整流程', module: '订单模块', steps: 5, priority: 'P0', status: 'active', lastRun: '25分钟前', passRate: '98.5%', tags: ['核心', '冒烟'], dataDriven: true },
-  { id: 4, name: '订单取消-退款验证', module: '订单模块', steps: 4, priority: 'P1', status: 'active', lastRun: '25分钟前', passRate: '95.2%', tags: ['核心'], dataDriven: false },
-  { id: 5, name: '商品搜索-关键词匹配', module: '商品模块', steps: 2, priority: 'P1', status: 'active', lastRun: '2小时前', passRate: '100%', tags: ['搜索'], dataDriven: true },
-  { id: 6, name: '支付-微信支付渠道', module: '支付模块', steps: 4, priority: 'P0', status: 'active', lastRun: '1小时前', passRate: '97.8%', tags: ['核心', '支付'], dataDriven: false },
-  { id: 7, name: '支付-支付宝渠道', module: '支付模块', steps: 4, priority: 'P0', status: 'active', lastRun: '1小时前', passRate: '96.5%', tags: ['核心', '支付'], dataDriven: false },
-  { id: 8, name: '物流状态-轮询查询', module: '物流模块', steps: 3, priority: 'P2', status: 'disabled', lastRun: '3天前', passRate: '89.0%', tags: ['物流'], dataDriven: false },
-  { id: 9, name: '用户信息-修改头像', module: '用户模块', steps: 3, priority: 'P2', status: 'active', lastRun: '1天前', passRate: '100%', tags: ['用户'], dataDriven: false },
-  { id: 10, name: '订单列表-分页查询', module: '订单模块', steps: 2, priority: 'P1', status: 'active', lastRun: '25分钟前', passRate: '100%', tags: ['查询'], dataDriven: true },
-];
-
-const priorityColors = {
+const priorityColors: Record<string, string> = {
   P0: 'bg-red-100 text-red-700',
   P1: 'bg-amber-100 text-amber-700',
   P2: 'bg-blue-100 text-blue-700',
   P3: 'bg-slate-100 text-slate-600',
 };
 
-export default function TestCasesPage() {
-  const [search, setSearch] = useState('');
-  const [expandedCase, setExpandedCase] = useState<number | null>(null);
+const methodOptions: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
-  const filtered = testCases.filter(
-    (tc) => tc.name.includes(search) || tc.module.includes(search)
+interface ExtraAssertionForm {
+  type: 'jsonpath' | 'header' | 'response_time' | 'json_schema' | 'regex' | 'xpath';
+  expr: string;
+  op: string;
+  expected: string;
+}
+
+interface ExtractForm {
+  name: string;
+  source: 'body' | 'header' | 'status_code';
+  expr: string;
+}
+
+interface StepForm {
+  name: string;
+  apiId: string;
+  method: HttpMethod;
+  path: string;
+  headers: string;
+  params: string;
+  body: string;
+  expectedStatus: string;
+  expectedContains: string;
+  assertions: ExtraAssertionForm[];
+  extracts: ExtractForm[];
+  waitBefore: string;
+  retry: string;
+  repeat: string;
+  when: string;
+  /** 原始步骤，保存时保留表单未覆盖的字段 */
+  raw?: AstStep;
+}
+
+const emptyStep = (): StepForm => ({
+  name: '',
+  apiId: '',
+  method: 'GET',
+  path: '',
+  headers: '',
+  params: '',
+  body: '',
+  expectedStatus: '200',
+  expectedContains: '',
+  assertions: [],
+  extracts: [],
+  waitBefore: '',
+  retry: '',
+  repeat: '',
+  when: '',
+});
+
+const assertionTypeLabels: Record<ExtraAssertionForm['type'], string> = {
+  jsonpath: 'JSONPath',
+  header: '响应头',
+  response_time: '响应时间(ms)',
+  json_schema: 'JSON Schema',
+  regex: '正则匹配',
+  xpath: 'XPath',
+};
+
+const operatorOptions = ['eq', 'ne', 'contains', 'gt', 'gte', 'lt', 'lte', 'in', 'not_in'];
+
+const emptyForm = {
+  name: '',
+  module: '默认模块',
+  priority: 'P1',
+  tags: '',
+  description: '',
+};
+
+export default function TestCasesPage() {
+  const { selectedId, selected } = useProjects();
+  const can = useCapability();
+  const canWrite = can('case:write');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const confirm = useConfirm();
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [mode, setMode] = useState<'ast' | 'code'>('ast');
+  const [codeText, setCodeText] = useState('');
+  const [dataDriven, setDataDriven] = useState(false);
+  const [dataSetId, setDataSetId] = useState('');
+  const [form, setForm] = useState(emptyForm);
+  const [steps, setSteps] = useState<StepForm[]>([emptyStep()]);
+  const [setupText, setSetupText] = useState('');
+  const [teardownText, setTeardownText] = useState('');
+  const [runCase, setRunCase] = useState<TestCase | null>(null);
+  const [runEnvId, setRunEnvId] = useState('');
+  const [running, setRunning] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+
+  const query = useMemo(() => {
+    const params = new URLSearchParams({
+      page: String(page),
+      page_size: String(pageSize),
+    });
+    if (selectedId) params.set('project', String(selectedId));
+    if (search) params.set('search', search);
+    return `/testcases/?${params.toString()}`;
+  }, [selectedId, page, pageSize, search]);
+
+  const caseApi = useApi<Paginated<TestCase>>(selectedId ? query : null);
+  const apiList = useApi<Paginated<ApiDefinition>>(
+    selectedId ? `/apis/?project=${selectedId}&page_size=200` : null
   );
+  const envList = useApi<Paginated<Environment>>(
+    selectedId ? `/environments/?project=${selectedId}&page_size=100` : null
+  );
+  const datasetList = useApi<Paginated<DataSet>>(
+    selectedId ? `/datasets/?project=${selectedId}&page_size=200` : null
+  );
+  const cases = caseApi.data?.results ?? [];
+  const apis = apiList.data?.results ?? [];
+  const environments = envList.data?.results ?? [];
+  const datasets = datasetList.data?.results ?? [];
+  const activeDataset = datasets.find((item) => String(item.id) === dataSetId);
+
+  const updateStep = (index: number, patch: Partial<StepForm>) => {
+    setSteps((prev) => prev.map((step, i) => (i === index ? { ...step, ...patch } : step)));
+  };
+
+  // 筛选与分页写入 URL，刷新或分享链接后可恢复
+  useEffect(() => {
+    const params = readUrlParams(['search', 'page', 'page_size']);
+    if (params.search) setSearch(params.search);
+    if (params.page) setPage(Number(params.page));
+    if (params.page_size) setPageSize(Number(params.page_size));
+  }, []);
+
+  useEffect(() => {
+    writeUrlParams({
+      search,
+      page: page > 1 ? page : '',
+      page_size: pageSize,
+    });
+  }, [search, page, pageSize]);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm(emptyForm);
+    setSteps([emptyStep()]);
+    setSetupText('');
+    setTeardownText('');
+    setMode('ast');
+    setCodeText('');
+    setDataDriven(false);
+    setDataSetId('');
+    setOpen(true);
+  };
+
+  const openEdit = (item: TestCase) => {
+    setEditingId(item.id);
+    setForm({
+      name: item.name,
+      module: item.module,
+      priority: item.priority,
+      tags: item.tags.join(', '),
+      description: item.description,
+    });
+    setMode(item.mode);
+    setCodeText(item.code ?? '');
+    setDataDriven(Boolean(item.data_driven));
+    setDataSetId(item.data_set ? String(item.data_set) : '');
+    setSetupText(
+      item.setup_steps?.length ? JSON.stringify(item.setup_steps, null, 2) : ''
+    );
+    setTeardownText(
+      item.teardown_steps?.length ? JSON.stringify(item.teardown_steps, null, 2) : ''
+    );
+    setSteps(
+      item.steps.length === 0
+        ? [emptyStep()]
+        : item.steps.map((step, index) => ({
+            name: step.name ?? `步骤${index + 1}`,
+            apiId: step.api_id ? String(step.api_id) : '',
+            method: step.method ?? 'GET',
+            path: step.path ?? '',
+            headers:
+              step.headers && Object.keys(step.headers).length
+                ? JSON.stringify(step.headers, null, 2)
+                : '',
+            params:
+              step.params && Object.keys(step.params).length
+                ? JSON.stringify(step.params, null, 2)
+                : '',
+            body: step.json === undefined ? '' : JSON.stringify(step.json, null, 2),
+            expectedStatus: String(
+              (step.assertions?.find((assertion) => assertion.type === 'status_code')
+                ?.expected as number | undefined) ?? 200
+            ),
+            expectedContains: String(
+              step.assertions?.find((assertion) => assertion.type === 'contains')
+                ?.expected ?? ''
+            ),
+            assertions: (step.assertions ?? [])
+              .filter((assertion) =>
+                [
+                  'jsonpath',
+                  'header',
+                  'response_time',
+                  'json_schema',
+                  'regex',
+                  'xpath',
+                ].includes(assertion.type)
+              )
+              .map((assertion) => ({
+                type: assertion.type as ExtraAssertionForm['type'],
+                expr: String(assertion.expr ?? ''),
+                op: assertion.op ?? 'eq',
+                expected:
+                  assertion.type === 'json_schema'
+                    ? JSON.stringify(assertion.schema ?? {})
+                    : assertion.expected === undefined
+                      ? ''
+                      : String(assertion.expected),
+              })),
+            extracts: (step.extract ?? []).map((rule) => ({
+              name: rule.name,
+              source: (rule.source as ExtractForm['source']) ?? 'body',
+              expr: rule.expr ?? '',
+            })),
+            waitBefore: step.wait_before ? String(step.wait_before) : '',
+            retry: step.retry ? String(step.retry) : '',
+            repeat: step.repeat ? String(step.repeat) : '',
+            when: step.when ?? '',
+            raw: step,
+          }))
+    );
+    setOpen(true);
+  };
+
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!selectedId) return;
+    setSaving(true);
+    try {
+      let payloadSteps: AstStep[] = [];
+      if (mode === 'ast') {
+        payloadSteps = steps.map((step, index) => {
+          let jsonBody: unknown;
+          if (step.body.trim()) {
+            try {
+              jsonBody = JSON.parse(step.body);
+            } catch {
+              throw new Error(`第 ${index + 1} 步请求体不是合法 JSON`);
+            }
+          }
+          const apiItem = apis.find((item) => String(item.id) === step.apiId);
+          const statusRaw = step.expectedStatus.trim() || '200';
+          const expectedStatus = /^-?\d+$/.test(statusRaw) ? Number(statusRaw) : statusRaw;
+          const toValue = (raw: string) =>
+            /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
+          const extraAssertions = step.assertions.map((item) => {
+            if (item.type === 'json_schema') {
+              let schema: Record<string, unknown>;
+              try {
+                schema = JSON.parse(item.expected.trim() || '{}');
+              } catch {
+                throw new Error(`第 ${index + 1} 步 JSON Schema 不是合法 JSON`);
+              }
+              return { type: 'json_schema' as const, schema };
+            }
+            if (!item.expr.trim()) {
+              throw new Error(
+                `第 ${index + 1} 步的「${assertionTypeLabels[item.type]}」断言缺少表达式`
+              );
+            }
+            if (item.type === 'regex') {
+              return { type: 'regex' as const, pattern: item.expr.trim() };
+            }
+            if (item.type === 'xpath') {
+              return {
+                type: 'xpath' as const,
+                expr: item.expr.trim(),
+                op: item.op || 'eq',
+                expected: toValue(item.expected.trim()),
+              };
+            }
+            return {
+              type: item.type,
+              op: item.op || 'eq',
+              expected: toValue(item.expected.trim()),
+              ...(item.type === 'header'
+                ? { name: item.expr.trim() }
+                : item.type === 'jsonpath'
+                  ? { expr: item.expr.trim() }
+                  : {}),
+            };
+          });
+          const extracts = step.extracts.map((item, ruleIndex) => {
+            if (!item.name.trim()) {
+              throw new Error(`第 ${index + 1} 步第 ${ruleIndex + 1} 个变量提取缺少变量名`);
+            }
+            if (item.source !== 'status_code' && !item.expr.trim()) {
+              throw new Error(`第 ${index + 1} 步变量「${item.name}」缺少提取表达式`);
+            }
+            return { name: item.name.trim(), source: item.source, expr: item.expr.trim() };
+          });
+          const parseObjectField = (
+            text: string,
+            label: string
+          ): Record<string, string> | undefined => {
+            if (!text.trim()) return undefined;
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              throw new Error(`第 ${index + 1} 步${label}不是合法 JSON`);
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error(`第 ${index + 1} 步${label}需为 JSON 对象`);
+            }
+            return parsed as Record<string, string>;
+          };
+          const headersValue = parseObjectField(step.headers, '请求头');
+          const paramsValue = parseObjectField(step.params, '查询参数');
+
+          // 以原始步骤为底，仅覆盖表单可见字段，避免保存时丢掉 headers/params 等未在表单中的键
+          const merged: AstStep = { ...(step.raw ?? {}) };
+          merged.name = step.name || `步骤${index + 1}`;
+          merged.method = step.method;
+          merged.path = step.path || apiItem?.path || '';
+          if (apiItem) merged.api_id = apiItem.id;
+          else delete merged.api_id;
+
+          if (jsonBody !== undefined) merged.json = jsonBody;
+          else delete merged.json;
+          if (headersValue) merged.headers = headersValue;
+          else delete merged.headers;
+          if (paramsValue) merged.params = paramsValue;
+          else delete merged.params;
+
+          merged.assertions = [
+            {
+              type: 'status_code' as const,
+              op: 'eq',
+              expected: expectedStatus,
+            },
+            ...(step.expectedContains.trim()
+              ? [
+                  {
+                    type: 'contains' as const,
+                    op: 'contains',
+                    expected: step.expectedContains.trim(),
+                  },
+                ]
+              : []),
+            ...extraAssertions,
+          ];
+
+          if (extracts.length > 0) merged.extract = extracts;
+          else delete merged.extract;
+          if (step.waitBefore.trim()) merged.wait_before = Number(step.waitBefore);
+          else delete merged.wait_before;
+          if (step.retry.trim()) merged.retry = Number(step.retry);
+          else delete merged.retry;
+          if (step.repeat.trim()) merged.repeat = Number(step.repeat);
+          else delete merged.repeat;
+          if (step.when.trim()) merged.when = step.when.trim();
+          else delete merged.when;
+          return merged;
+        });
+      }
+      const parseStepJson = (text: string, label: string): AstStep[] => {
+        if (!text.trim()) return [];
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new Error(`${label}不是合法 JSON`);
+        }
+        if (!Array.isArray(parsed)) {
+          throw new Error(`${label}需为 JSON 数组`);
+        }
+        return parsed as AstStep[];
+      };
+      const setupSteps = mode === 'ast' ? parseStepJson(setupText, '前置步骤') : [];
+      const teardownSteps = mode === 'ast' ? parseStepJson(teardownText, '后置步骤') : [];
+      const body = {
+        name: form.name,
+        module: form.module,
+        priority: form.priority,
+        tags: form.tags
+          .split(',')
+          .map((tag) => tag.trim())
+          .filter(Boolean),
+        description: form.description,
+        mode,
+        steps: payloadSteps,
+        setup_steps: setupSteps,
+        teardown_steps: teardownSteps,
+        code: mode === 'code' ? codeText : '',
+        data_driven: dataDriven,
+        data_set: dataDriven && dataSetId ? Number(dataSetId) : null,
+      };
+      if (dataDriven && !dataSetId) {
+        throw new Error('开启数据驱动后必须选择数据集');
+      }
+      if (editingId) {
+        await apiRequest(`/testcases/${editingId}/`, { method: 'PATCH', body });
+        toast.success('用例已更新');
+      } else {
+        await apiRequest('/testcases/', {
+          method: 'POST',
+          body: { ...body, project: selectedId, variables: {} },
+        });
+        toast.success('用例创建成功');
+      }
+      setOpen(false);
+      setForm(emptyForm);
+      setSteps([emptyStep()]);
+      setSetupText('');
+      setTeardownText('');
+      setDataDriven(false);
+      setDataSetId('');
+      caseApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (item: TestCase) => {
+    const confirmed = await confirm({
+      title: '删除测试用例',
+      description: `确认删除用例「${item.name}」？`,
+      confirmText: '删除',
+    });
+    if (!confirmed) return;
+    try {
+      await apiRequest(`/testcases/${item.id}/`, { method: 'DELETE' });
+      toast.success('用例已删除');
+      if (expanded === item.id) setExpanded(null);
+      caseApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const handleDuplicate = async (item: TestCase) => {
+    try {
+      await apiRequest(`/testcases/${item.id}/duplicate/`, { method: 'POST' });
+      toast.success('用例已复制');
+      caseApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '复制失败');
+    }
+  };
+
+  const handleToggleStatus = async (item: TestCase) => {
+    try {
+      await apiRequest(`/testcases/${item.id}/`, {
+        method: 'PATCH',
+        body: { status: item.status === 'active' ? 'disabled' : 'active' },
+      });
+      toast.success(item.status === 'active' ? '用例已禁用' : '用例已启用');
+      caseApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '更新失败');
+    }
+  };
+
+  const handleRun = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!runCase || !runEnvId) return;
+    setRunning(true);
+    try {
+      const result = await apiRequest<{ run_no: string; run_id: number }>(
+        `/testcases/${runCase.id}/run/`,
+        { method: 'POST', body: { environment: Number(runEnvId) } }
+      );
+      toast.success(`已触发执行 ${result.run_no}`);
+      setRunCase(null);
+      setRunEnvId('');
+      caseApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '执行失败');
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return;
+    const confirmed = await confirm({
+      title: '批量删除用例',
+      description: `确认删除选中的 ${selectedIds.length} 个用例？删除后不可恢复。`,
+      confirmText: '删除',
+    });
+    if (!confirmed) return;
+    setBulkDeleting(true);
+    try {
+      const result = await apiRequest<{ deleted: number; skipped: number }>(
+        '/testcases/bulk-delete/',
+        { method: 'POST', body: { ids: selectedIds } }
+      );
+      toast.success(
+        `已删除 ${result.deleted} 个${result.skipped ? `，跳过 ${result.skipped} 个` : ''}`
+      );
+      setSelectedIds([]);
+      setExpanded(null);
+      caseApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量删除失败');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  if (!selectedId) {
+    return (
+      <div>
+        <PageHeader title="用例编排" description="步骤式编排测试用例，支持变量传递与断言配置" />
+        <EmptyState message="请先创建并选择项目" />
+      </div>
+    );
+  }
 
   return (
     <div>
       <PageHeader
         title="用例编排"
-        description="步骤式编排测试用例，支持变量传递、断言配置与数据驱动"
+        description={`${selected?.name ?? ''} 的测试用例，JSON AST 编排并可直接执行`}
         actions={
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm">
-              <Code2 className="mr-1.5 h-3.5 w-3.5" />
-              代码模式
+          canWrite ? (
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="mr-1.5 h-3.5 w-3.5" />
+              新建用例
             </Button>
-            <Dialog>
-              <DialogTrigger asChild>
-                <Button size="sm">
-                  <Plus className="mr-1.5 h-3.5 w-3.5" />
-                  新建用例
-                </Button>
-              </DialogTrigger>
-              <DialogContent className="max-w-3xl">
-                <DialogHeader>
-                  <DialogTitle>新建测试用例</DialogTitle>
-                </DialogHeader>
-                <div className="space-y-4 pt-2">
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="text-sm font-medium text-slate-700">用例名称</label>
-                      <Input placeholder="如: 用户登录-正常流程" className="mt-1.5" />
-                    </div>
-                    <div>
-                      <label className="text-sm font-medium text-slate-700">所属模块</label>
-                      <Input placeholder="如: 认证模块" className="mt-1.5" />
-                    </div>
-                  </div>
-
-                  {/* Steps */}
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <label className="text-sm font-medium text-slate-700">测试步骤</label>
-                      <Button variant="outline" size="sm" className="h-7 text-xs">
-                        <Plus className="mr-1 h-3 w-3" />
-                        添加步骤
-                      </Button>
-                    </div>
-                    <div className="space-y-2">
-                      {[1, 2, 3].map((step) => (
-                        <div key={step} className="flex items-center gap-2 rounded-md border border-slate-200 bg-slate-50 p-3">
-                          <GripVertical className="h-4 w-4 text-slate-300" />
-                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-100 text-xs font-medium text-blue-700">
-                            {step}
-                          </span>
-                          <div className="flex-1 grid grid-cols-4 gap-2">
-                            <select className="rounded border border-slate-200 bg-white px-2 py-1 text-xs">
-                              <option>POST</option>
-                              <option>GET</option>
-                              <option>PUT</option>
-                              <option>DELETE</option>
-                            </select>
-                            <Input placeholder="选择接口" className="h-7 text-xs col-span-2" />
-                            <Input placeholder="数据集(可选)" className="h-7 text-xs" />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Assertions */}
-                  <div>
-                    <label className="text-sm font-medium text-slate-700">断言配置</label>
-                    <div className="mt-1.5 space-y-2">
-                      <div className="flex items-center gap-2 rounded border border-slate-200 bg-white p-2">
-                        <span className="text-xs text-slate-500">状态码</span>
-                        <span className="text-xs font-medium">== 200</span>
-                      </div>
-                      <div className="flex items-center gap-2 rounded border border-slate-200 bg-white p-2">
-                        <span className="text-xs text-slate-500">JSONPath</span>
-                        <span className="font-mono text-xs">$.code == 0</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex justify-end gap-2 pt-2">
-                    <Button variant="outline" size="sm">取消</Button>
-                    <Button size="sm">创建</Button>
-                  </div>
-                </div>
-              </DialogContent>
-            </Dialog>
-          </div>
+          ) : (
+            <span className="text-xs text-slate-400">只读角色不可编辑用例</span>
+          )
         }
       />
 
-      {/* Search & Filter */}
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex items-center gap-3">
         <div className="relative w-72">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <Input
             placeholder="搜索用例名称或模块..."
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
             className="pl-9"
           />
         </div>
-        <span className="text-xs text-slate-500">共 {filtered.length} 个用例</span>
+        {selectedIds.length > 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="text-red-600 hover:bg-red-50 hover:text-red-700"
+            onClick={handleBulkDelete}
+            disabled={bulkDeleting}
+          >
+            <Trash2 className="mr-1.5 h-3.5 w-3.5" />
+            批量删除（{selectedIds.length}）
+          </Button>
+        )}
+        <span className="ml-auto text-xs text-slate-400">共 {caseApi.data?.count ?? 0} 个用例</span>
       </div>
 
-      {/* Test Case List */}
-      <div className="rounded-lg border border-slate-200 bg-white">
-        <table className="w-full">
-          <thead>
-            <tr className="border-b border-slate-100">
-              <th className="w-8 px-3 py-2.5" />
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">用例名称</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">模块</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">步骤</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">优先级</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">标签</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">数据驱动</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">通过率</th>
-              <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">最近执行</th>
-              <th className="px-4 py-2.5 text-right text-xs font-medium text-slate-500">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.map((tc) => (
-              <Fragment key={tc.id}>
-                <tr className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors">
-                  <td className="px-3 py-2.5">
-                    <button
-                      onClick={() => setExpandedCase(expandedCase === tc.id ? null : tc.id)}
-                      className="rounded p-0.5 text-slate-400 hover:text-slate-600"
-                    >
-                      {expandedCase === tc.id ? (
-                        <ChevronDown className="h-4 w-4" />
-                      ) : (
-                        <ChevronRight className="h-4 w-4" />
-                      )}
-                    </button>
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <span className="text-sm font-medium text-slate-700">{tc.name}</span>
-                  </td>
-                  <td className="px-4 py-2.5 text-xs text-slate-500">{tc.module}</td>
-                  <td className="px-4 py-2.5">
-                    <span className="text-xs text-slate-600">{tc.steps} 步</span>
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${priorityColors[tc.priority]}`}>
-                      {tc.priority}
-                    </span>
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <div className="flex gap-1">
-                      {tc.tags.map((tag) => (
-                        <span key={tag} className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                          {tag}
+      {caseApi.loading ? (
+        <LoadingState />
+      ) : caseApi.error ? (
+        <ErrorState message={caseApi.error} onRetry={caseApi.refresh} />
+      ) : cases.length === 0 ? (
+        <EmptyState message="暂无测试用例" hint="点击右上角新建用例" />
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+          <table className="w-full">
+            <thead>
+              <tr className="border-b border-slate-100">
+                <th className="w-16 px-3 py-2.5">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5 align-middle"
+                    checked={
+                      cases.length > 0 && cases.every((item) => selectedIds.includes(item.id))
+                    }
+                    onChange={(event) =>
+                      setSelectedIds(event.target.checked ? cases.map((item) => item.id) : [])
+                    }
+                  />
+                </th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">用例名称</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">模块</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">步骤</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">优先级</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">状态</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">最近执行</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">通过率</th>
+                <th className="px-4 py-2.5 text-right text-xs font-medium text-slate-500">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cases.map((item) => {
+                const status = item.last_status
+                  ? runStatusMap[item.last_status as keyof typeof runStatusMap]
+                  : null;
+                return (
+                  <tr key={item.id} className="border-b border-slate-50 hover:bg-slate-50/50">
+                    <td className="px-3 py-2.5">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          className="h-3.5 w-3.5"
+                          checked={selectedIds.includes(item.id)}
+                          onChange={() =>
+                            setSelectedIds((prev) =>
+                              prev.includes(item.id)
+                                ? prev.filter((id) => id !== item.id)
+                                : [...prev, item.id]
+                            )
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setExpanded(expanded === item.id ? null : item.id)}
+                          className="rounded p-0.5 text-slate-400 hover:text-slate-600"
+                        >
+                          {expanded === item.id ? (
+                            <ChevronDown className="h-4 w-4" />
+                          ) : (
+                            <ChevronRight className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="text-sm font-medium text-slate-700">{item.name}</div>
+                      <div className="mt-0.5 flex gap-1">
+                        <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-600">
+                          {item.mode === 'code' ? '代码模式' : 'AST'}
                         </span>
-                      ))}
-                    </div>
-                  </td>
-                  <td className="px-4 py-2.5">
-                    {tc.dataDriven ? (
-                      <StatusBadge variant="info">参数化</StatusBadge>
-                    ) : (
-                      <span className="text-xs text-slate-400">-</span>
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <span className="text-sm font-medium text-slate-700">{tc.passRate}</span>
-                  </td>
-                  <td className="px-4 py-2.5 text-xs text-slate-500">{tc.lastRun}</td>
-                  <td className="px-4 py-2.5">
-                    <div className="flex items-center justify-end gap-1">
-                      <button className="rounded p-1 text-emerald-500 hover:bg-emerald-50">
-                        <Play className="h-3.5 w-3.5" />
-                      </button>
-                      <button className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600">
-                        <Copy className="h-3.5 w-3.5" />
-                      </button>
-                      <button className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600">
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-                {expandedCase === tc.id && (
-                  <tr key={`${tc.id}-detail`} className="bg-slate-50/50">
-                    <td colSpan={10} className="px-6 py-4">
-                      <div className="text-xs text-slate-500 mb-2 font-medium">步骤详情</div>
-                      <div className="space-y-2">
-                        {Array.from({ length: tc.steps }).map((_, i) => (
-                          <div key={i} className="flex items-center gap-3 rounded border border-slate-200 bg-white p-2.5">
-                            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[10px] font-medium text-blue-700">
-                              {i + 1}
-                            </span>
-                            <span className="font-mono text-xs text-slate-500">
-                              Step {i + 1}: 调用接口 → 提取变量 → 执行断言
-                            </span>
-                          </div>
+                        {item.tags.map((tag) => (
+                          <span key={tag} className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                            {tag}
+                          </span>
                         ))}
+                      </div>
+                      {expanded === item.id && (
+                        <div className="mt-3 space-y-2 border-l-2 border-blue-100 pl-3">
+                          {item.steps.length === 0 ? (
+                            <p className="text-xs text-slate-400">暂未配置步骤</p>
+                          ) : (
+                            item.steps.map((step, index) => (
+                              <div key={index} className="flex items-center gap-2 text-xs">
+                                <GripVertical className="h-3 w-3 text-slate-300" />
+                                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[10px] font-medium text-blue-700">
+                                  {index + 1}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-500">
+                                  {step.method ?? 'GET'}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-600">
+                                  {step.path || `接口 #${step.api_id ?? '-'}`}
+                                </span>
+                                <span className="text-slate-400">{step.name}</span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-xs text-slate-500">{item.module}</td>
+                    <td className="px-4 py-2.5 text-xs text-slate-500">{item.step_count}</td>
+                    <td className="px-4 py-2.5">
+                      <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${priorityColors[item.priority]}`}>
+                        {item.priority}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {item.status === 'active' ? (
+                        <StatusBadge variant="success">启用</StatusBadge>
+                      ) : (
+                        <StatusBadge variant="default">禁用</StatusBadge>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-xs text-slate-500">
+                      <div>{formatRelative(item.last_run_at)}</div>
+                      {status && (
+                        <span className="text-[11px] text-slate-400">{status.label}</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-xs text-slate-600">
+                      {item.last_pass_rate === null || item.last_pass_rate === undefined
+                        ? '-'
+                        : `${item.last_pass_rate}%`}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="flex items-center justify-end gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRunCase(item);
+                            setRunEnvId(environments[0] ? String(environments[0].id) : '');
+                          }}
+                          className="flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-blue-600 hover:bg-blue-50"
+                        >
+                          <Play className="h-3 w-3" />
+                          执行
+                        </button>
+                        <button
+                          type="button"
+                          title="编辑用例"
+                          onClick={() => openEdit(item)}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="复制用例"
+                          onClick={() => handleDuplicate(item)}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title={item.status === 'active' ? '禁用用例' : '启用用例'}
+                          onClick={() => handleToggleStatus(item)}
+                          className="rounded p-1 text-slate-400 hover:bg-amber-50 hover:text-amber-600"
+                        >
+                          <Power className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="删除用例"
+                          onClick={() => handleDelete(item)}
+                          className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </td>
                   </tr>
-                )}
-              </Fragment>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                );
+              })}
+            </tbody>
+          </table>
+          <div className="px-4 pb-3">
+            <DataPagination
+              page={caseApi.data?.page ?? page}
+              pageSize={caseApi.data?.page_size ?? pageSize}
+              total={caseApi.data?.count ?? 0}
+              totalPages={caseApi.data?.total_pages ?? 1}
+              onPageChange={(next) => {
+                setPage(next);
+                setSelectedIds([]);
+              }}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+              className="mt-0 rounded-none border-0 border-t border-slate-100 px-1"
+            />
+          </div>
+        </div>
+      )}
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{editingId ? '编辑测试用例' : '新建测试用例'}</DialogTitle>
+          </DialogHeader>
+          <form className="space-y-4 pt-2" onSubmit={handleSubmit}>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div>
+                <label className="text-sm font-medium text-slate-700">用例名称</label>
+                <Input
+                  placeholder="如: 用户登录-正常流程"
+                  className="mt-1.5"
+                  value={form.name}
+                  onChange={(event) => setForm({ ...form, name: event.target.value })}
+                  required
+                />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-slate-700">所属模块</label>
+                <Input
+                  placeholder="如: 认证模块"
+                  className="mt-1.5"
+                  value={form.module}
+                  onChange={(event) => setForm({ ...form, module: event.target.value })}
+                />
+              </div>
+              <div>
+                <label className="text-sm font-medium text-slate-700">优先级</label>
+                <select
+                  className="mt-1.5 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
+                  value={form.priority}
+                  onChange={(event) => setForm({ ...form, priority: event.target.value })}
+                >
+                  {['P0', 'P1', 'P2', 'P3'].map((priority) => (
+                    <option key={priority} value={priority}>
+                      {priority}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="text-sm font-medium text-slate-700">编排模式</label>
+              <select
+                className="mt-1.5 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
+                value={mode}
+                onChange={(event) => setMode(event.target.value as 'ast' | 'code')}
+              >
+                <option value="ast">可视化步骤（JSON AST）</option>
+                <option value="code">代码模式（pytest）</option>
+              </select>
+            </div>
+
+            <div className="rounded-md border border-slate-200 p-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-sm font-medium text-slate-700">数据驱动</p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    按数据集每一行执行一次用例，行内字段用 {'{{字段名}}'} 注入路径、请求头或请求体
+                  </p>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={dataDriven}
+                    onChange={(event) => {
+                      setDataDriven(event.target.checked);
+                      if (!event.target.checked) setDataSetId('');
+                    }}
+                  />
+                  启用
+                </label>
+              </div>
+              {dataDriven && (
+                <div className="mt-3 space-y-2">
+                  <select
+                    className="w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
+                    value={dataSetId}
+                    onChange={(event) => setDataSetId(event.target.value)}
+                    required
+                  >
+                    <option value="">请选择数据集</option>
+                    {datasets.map((dataset) => (
+                      <option key={dataset.id} value={dataset.id}>
+                        {dataset.name}（{dataset.rows_count} 行）
+                      </option>
+                    ))}
+                  </select>
+                  {datasets.length === 0 && (
+                    <p className="text-[11px] text-amber-600">
+                      当前项目暂无数据集，请先到「数据管理」导入数据。
+                    </p>
+                  )}
+                  {activeDataset && (
+                    <div className="rounded bg-slate-50 p-2">
+                      <p className="text-[11px] text-slate-500">
+                        可用字段（{activeDataset.rows_count} 行），点击复制占位符：
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {activeDataset.columns.map((column) => (
+                          <button
+                            key={column}
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(`{{${column}}}`);
+                              toast.success(`已复制 {{${column}}}`);
+                            }}
+                            className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 hover:border-blue-300 hover:text-blue-600"
+                          >
+                            {`{{${column}}}`}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {mode === 'ast' && (
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <label className="text-sm font-medium text-slate-700">测试步骤</label>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setSteps((prev) => [...prev, emptyStep()])}
+                >
+                  <Plus className="mr-1 h-3 w-3" />
+                  添加步骤
+                </Button>
+              </div>
+              <div className="max-h-[30rem] space-y-2 overflow-y-auto pr-1">
+                {steps.map((step, index) => (
+                  <div key={index} className="rounded-md border border-slate-200 bg-slate-50 p-3">
+                    <div className="mb-2 flex items-center gap-2">
+                      <span className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-100 text-xs font-medium text-blue-700">
+                        {index + 1}
+                      </span>
+                      <Input
+                        placeholder="步骤名称（可选）"
+                        className="h-7 flex-1 bg-white text-xs"
+                        value={step.name}
+                        onChange={(event) => updateStep(index, { name: event.target.value })}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSteps((prev) =>
+                            prev.length === 1 ? prev : prev.filter((_, i) => i !== index)
+                          )
+                        }
+                        className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                      <select
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-xs"
+                        value={step.apiId}
+                        onChange={(event) => {
+                          const apiId = event.target.value;
+                          const apiItem = apis.find((item) => String(item.id) === apiId);
+                          updateStep(index, {
+                            apiId,
+                            method: apiItem?.method ?? step.method,
+                            path: apiItem?.path ?? step.path,
+                          });
+                        }}
+                      >
+                        <option value="">选择接口（可选）</option>
+                        {apis.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.method} {item.path}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-xs"
+                        value={step.method}
+                        onChange={(event) =>
+                          updateStep(index, { method: event.target.value as HttpMethod })
+                        }
+                      >
+                        {methodOptions.map((method) => (
+                          <option key={method} value={method}>
+                            {method}
+                          </option>
+                        ))}
+                      </select>
+                      <Input
+                        placeholder="/api/v1/..."
+                        className="col-span-1 h-7 font-mono text-xs"
+                        value={step.path}
+                        onChange={(event) => updateStep(index, { path: event.target.value })}
+                        required
+                      />
+                      <Input
+                        placeholder="如 200 或 {{expected_status}}"
+                        className="h-7 text-xs"
+                        value={step.expectedStatus}
+                        onChange={(event) =>
+                          updateStep(index, { expectedStatus: event.target.value })
+                        }
+                      />
+                    </div>
+                    <Input
+                      placeholder="响应包含（可选，支持 {{字段}}，如：密码错误）"
+                      className="mt-2 h-7 text-xs"
+                      value={step.expectedContains}
+                      onChange={(event) =>
+                        updateStep(index, { expectedContains: event.target.value })
+                      }
+                    />
+                    <textarea
+                      className="mt-2 h-16 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                      placeholder='请求体 JSON（可选），支持 {{变量}} 占位'
+                      value={step.body}
+                      onChange={(event) => updateStep(index, { body: event.target.value })}
+                    />
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                      <textarea
+                        className="h-14 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                        placeholder='请求头 JSON（可选），如 {"Authorization": "Bearer {{token}}"}'
+                        value={step.headers}
+                        onChange={(event) => updateStep(index, { headers: event.target.value })}
+                      />
+                      <textarea
+                        className="h-14 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                        placeholder='查询参数 JSON（可选），如 {"status": "active"}'
+                        value={step.params}
+                        onChange={(event) => updateStep(index, { params: event.target.value })}
+                      />
+                    </div>
+                    <div className="mt-2 grid grid-cols-4 gap-1.5">
+                      <Input
+                        className="h-7 text-xs"
+                        placeholder="等待(ms)"
+                        value={step.waitBefore}
+                        onChange={(event) =>
+                          updateStep(index, { waitBefore: event.target.value })
+                        }
+                      />
+                      <Input
+                        className="h-7 text-xs"
+                        placeholder="重试次数"
+                        value={step.retry}
+                        onChange={(event) => updateStep(index, { retry: event.target.value })}
+                      />
+                      <Input
+                        className="h-7 text-xs"
+                        placeholder="重复次数"
+                        value={step.repeat}
+                        onChange={(event) => updateStep(index, { repeat: event.target.value })}
+                      />
+                      <Input
+                        className="h-7 font-mono text-xs"
+                        placeholder="条件，如 {{token}} == x"
+                        value={step.when}
+                        onChange={(event) => updateStep(index, { when: event.target.value })}
+                      />
+                    </div>
+
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateStep(index, {
+                            assertions: [
+                              ...step.assertions,
+                              { type: 'jsonpath', expr: '$.data.id', op: 'eq', expected: '' },
+                            ],
+                          })
+                        }
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:border-blue-300 hover:text-blue-600"
+                      >
+                        + 断言
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateStep(index, {
+                            extracts: [
+                              ...step.extracts,
+                              {
+                                name: `var_${step.extracts.length + 1}`,
+                                source: 'body',
+                                expr: '$.data.token',
+                              },
+                            ],
+                          })
+                        }
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:border-blue-300 hover:text-blue-600"
+                      >
+                        + 变量提取
+                      </button>
+                      <span className="text-[10px] text-slate-400">
+                        提取的变量可在后续步骤用 {'{{变量名}}'} 引用
+                      </span>
+                    </div>
+
+                    {step.assertions.length > 0 && (
+                      <div className="mt-2 space-y-1.5 rounded border border-slate-200 bg-white p-2">
+                        <p className="text-[11px] font-medium text-slate-500">高级断言</p>
+                        {step.assertions.map((assertion, assertionIndex) => (
+                          <div key={assertionIndex} className="flex items-center gap-1.5">
+                            <select
+                              className="w-28 rounded border border-slate-200 px-1.5 py-1 text-[11px]"
+                              value={assertion.type}
+                              onChange={(event) => {
+                                const nextType = event.target.value as ExtraAssertionForm['type'];
+                                updateStep(index, {
+                                  assertions: step.assertions.map((item, i) =>
+                                    i === assertionIndex
+                                      ? {
+                                          ...item,
+                                          type: nextType,
+                                          op: nextType === 'response_time' ? 'lte' : item.op,
+                                          expected:
+                                            nextType === 'response_time' ? '3000' : item.expected,
+                                        }
+                                      : item
+                                  ),
+                                });
+                              }}
+                            >
+                              {Object.entries(assertionTypeLabels).map(([value, label]) => (
+                                <option key={value} value={value}>
+                                  {label}
+                                </option>
+                              ))}
+                            </select>
+                            {assertion.type !== 'response_time' &&
+                              assertion.type !== 'json_schema' && (
+                              <Input
+                                className="h-7 flex-1 bg-white font-mono text-[11px]"
+                                placeholder={
+                                  assertion.type === 'header'
+                                    ? '响应头名，如 Content-Type'
+                                    : assertion.type === 'regex'
+                                      ? '正则表达式，如 "token"\\s*:\\s*"\\w+"'
+                                      : assertion.type === 'xpath'
+                                        ? 'XPath，如 ./root/user/name'
+                                        : 'JSONPath，如 $.data.id'
+                                }
+                                value={assertion.expr}
+                                onChange={(event) =>
+                                  updateStep(index, {
+                                    assertions: step.assertions.map((item, i) =>
+                                      i === assertionIndex
+                                        ? { ...item, expr: event.target.value }
+                                        : item
+                                    ),
+                                  })
+                                }
+                              />
+                            )}
+                            <select
+                              className="w-20 rounded border border-slate-200 px-1.5 py-1 text-[11px]"
+                              value={assertion.op}
+                              onChange={(event) =>
+                                updateStep(index, {
+                                  assertions: step.assertions.map((item, i) =>
+                                    i === assertionIndex
+                                      ? { ...item, op: event.target.value }
+                                      : item
+                                  ),
+                                })
+                              }
+                            >
+                              {operatorOptions.map((op) => (
+                                <option key={op} value={op}>
+                                  {op}
+                                </option>
+                              ))}
+                            </select>
+                            <Input
+                              className="h-7 flex-1 bg-white text-[11px]"
+                              placeholder={
+                                assertion.type === 'response_time'
+                                  ? '毫秒，如 3000'
+                                  : assertion.type === 'json_schema'
+                                    ? 'JSON Schema，如 {"type":"object","required":["code"]}'
+                                    : '期望值'
+                              }
+                              value={assertion.expected}
+                              onChange={(event) =>
+                                updateStep(index, {
+                                  assertions: step.assertions.map((item, i) =>
+                                    i === assertionIndex
+                                      ? { ...item, expected: event.target.value }
+                                      : item
+                                  ),
+                                })
+                              }
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateStep(index, {
+                                  assertions: step.assertions.filter(
+                                    (_, i) => i !== assertionIndex
+                                  ),
+                                })
+                              }
+                              className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-500"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {step.extracts.length > 0 && (
+                      <div className="mt-2 space-y-1.5 rounded border border-slate-200 bg-white p-2">
+                        <p className="text-[11px] font-medium text-slate-500">变量提取</p>
+                        {step.extracts.map((rule, ruleIndex) => (
+                          <div key={ruleIndex} className="flex items-center gap-1.5">
+                            <Input
+                              className="h-7 w-32 bg-white font-mono text-[11px]"
+                              placeholder="变量名"
+                              value={rule.name}
+                              onChange={(event) =>
+                                updateStep(index, {
+                                  extracts: step.extracts.map((item, i) =>
+                                    i === ruleIndex ? { ...item, name: event.target.value } : item
+                                  ),
+                                })
+                              }
+                            />
+                            <select
+                              className="w-24 rounded border border-slate-200 px-1.5 py-1 text-[11px]"
+                              value={rule.source}
+                              onChange={(event) =>
+                                updateStep(index, {
+                                  extracts: step.extracts.map((item, i) =>
+                                    i === ruleIndex
+                                      ? {
+                                          ...item,
+                                          source: event.target.value as ExtractForm['source'],
+                                        }
+                                      : item
+                                  ),
+                                })
+                              }
+                            >
+                              <option value="body">响应体</option>
+                              <option value="header">响应头</option>
+                              <option value="status_code">状态码</option>
+                            </select>
+                            <Input
+                              className="h-7 flex-1 bg-white font-mono text-[11px]"
+                              placeholder={rule.source === 'header' ? '响应头名' : 'JSONPath'}
+                              value={rule.expr}
+                              disabled={rule.source === 'status_code'}
+                              onChange={(event) =>
+                                updateStep(index, {
+                                  extracts: step.extracts.map((item, i) =>
+                                    i === ruleIndex ? { ...item, expr: event.target.value } : item
+                                  ),
+                                })
+                              }
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateStep(index, {
+                                  extracts: step.extracts.filter((_, i) => i !== ruleIndex),
+                                })
+                              }
+                              className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-500"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[11px] text-slate-400">
+                状态码与响应包含支持 {'{{字段}}'} 占位符，可配合数据驱动为每行设置不同预期；支持 JSONPath、响应头、响应时间、JSON Schema、正则与 XPath 断言。
+                内置动态变量：{'{{$timestamp}}'}、{'{{$uuid}}'}、{'{{$randomInt}}'}、{'{{$randomString}}'}，数据驱动行可用 {'{{row.字段}}'} 引用。
+              </p>
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-600">
+                    前置步骤（JSON 数组，可选）
+                  </label>
+                  <textarea
+                    className="mt-1 h-28 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                    placeholder='[{"name":"登录取 token","method":"POST","path":"/api/v1/auth/login","extract":[{"name":"token","expr":"$.data.token"}]}]'
+                    value={setupText}
+                    onChange={(event) => setSetupText(event.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-600">
+                    后置步骤（JSON 数组，可选）
+                  </label>
+                  <textarea
+                    className="mt-1 h-28 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                    placeholder='[{"name":"清理数据","method":"DELETE","path":"/api/v1/orders/{{order_id}}"}]'
+                    value={teardownText}
+                    onChange={(event) => setTeardownText(event.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+            )}
+
+            {mode === 'code' && (
+              <div>
+                <label className="text-sm font-medium text-slate-700">
+                  用例代码（pytest 函数）
+                </label>
+                <textarea
+                  className="mt-1.5 h-64 w-full rounded-md border border-slate-200 p-3 font-mono text-xs outline-none focus:border-blue-400"
+                  placeholder={'def test_health(api):\n    response = api.get("/api/v1/health/")\n    assert response.status_code == 200'}
+                  value={codeText}
+                  onChange={(event) => setCodeText(event.target.value)}
+                />
+                <p className="mt-1 text-[11px] text-slate-400">
+                  可使用 api 客户端发起请求，支持直接编写断言逻辑。
+                </p>
+              </div>
+            )}
+
+            <div className="sticky bottom-0 z-10 -mx-6 -mb-6 mt-2 flex justify-end gap-2 border-t border-slate-100 bg-white px-6 py-3">
+              <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={saving}>
+                {saving && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                保存
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(runCase)} onOpenChange={(value) => !value && setRunCase(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>执行用例</DialogTitle>
+          </DialogHeader>
+          <form className="space-y-4 pt-2" onSubmit={handleRun}>
+            <p className="text-sm text-slate-600">{runCase?.name}</p>
+            <div>
+              <label className="text-sm font-medium text-slate-700">执行环境</label>
+              <select
+                className="mt-1.5 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
+                value={runEnvId}
+                onChange={(event) => setRunEnvId(event.target.value)}
+                required
+              >
+                {environments.length === 0 && <option value="">请先创建环境</option>}
+                {environments.map((environment) => (
+                  <option key={environment.id} value={environment.id}>
+                    {environment.name} - {environment.label || environment.base_url}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setRunCase(null)}>
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={running || !runEnvId}>
+                {running && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                开始执行
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

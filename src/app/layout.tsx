@@ -1,6 +1,9 @@
 import type { Metadata } from 'next';
 import './globals.css';
-import { AppSidebar } from '@/components/app-sidebar';
+import { AppShell } from '@/components/app-shell';
+import { AuthProvider } from '@/components/auth-provider';
+import { ConfirmProvider } from '@/components/confirm-provider';
+import { ProjectProvider } from '@/components/project-provider';
 
 export const metadata: Metadata = {
   title: 'APITest - 接口自动化测试平台',
@@ -15,12 +18,13 @@ export default function RootLayout({
   return (
     <html lang="zh-CN">
       <body className="antialiased">
-        <div className="flex h-screen overflow-hidden bg-[#F8FAFC]">
-          <AppSidebar />
-          <main className="flex-1 overflow-y-auto">
-            <div className="p-6">{children}</div>
-          </main>
-        </div>
+        <AuthProvider>
+          <ConfirmProvider>
+            <ProjectProvider>
+              <AppShell>{children}</AppShell>
+            </ProjectProvider>
+          </ConfirmProvider>
+        </AuthProvider>
       </body>
     </html>
   );

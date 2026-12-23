@@ -163,3 +163,9 @@ Desktop.ini
 # Misc
 .coze-logs
 .codegraph/
+
+# Backend runtime artifacts（执行工作区、报告归档、日志、调度状态）
+backend/var/
+backend/logs/
+celerybeat-schedule*
+*.sqlite3
