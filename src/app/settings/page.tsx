@@ -462,7 +462,7 @@ export default function SettingsPage() {
                   <label className="flex items-center gap-2 rounded-md border border-slate-200 p-3 text-xs text-slate-600">
                     <input
                       type="checkbox"
-                      checked={notification?.notify_on_failure ?? true}
+                      checked={notification?.notify_on_failure ?? false}
                       onChange={(event) =>
                         setNotification(
                           notification
@@ -474,6 +474,9 @@ export default function SettingsPage() {
                     执行失败时发送通知
                   </label>
                 </div>
+                <p className="mt-2 text-[11px] text-slate-400">
+                  默认全部关闭，避免每次执行都发邮件；需要结果时可在「执行报告」里手动发送到指定邮箱。
+                </p>
               </div>
 
               <div className="flex justify-end">

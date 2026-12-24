@@ -126,6 +126,8 @@ export interface Assertion {
   name?: string;
   pattern?: string;
   schema?: Record<string, unknown>;
+  /** 期望值为空（或数据行无该字段）时跳过该校验 */
+  skip_if_empty?: boolean;
 }
 
 export interface AstStep {
@@ -165,6 +167,7 @@ export interface TestCase {
   data_driven: boolean;
   version: number;
   step_count: number;
+  primary_api?: { id: number; name: string; method: string; path: string } | null;
   review_status?: 'pending' | 'approved' | 'rejected';
   reviewed_by_name?: string;
   reviewed_at?: string | null;
@@ -306,10 +309,31 @@ export interface NotificationChannel {
   enabled: boolean;
   events: string[];
   event_choices?: string[];
+  trigger_filter: string[];
+  trigger_choices?: { value: string; label: string }[];
+  min_interval_minutes: number;
   template?: string;
   mention_owner?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface NotificationLog {
+  id: number;
+  run: number | null;
+  channel: number | null;
+  channel_name: string;
+  recipients: string;
+  subject: string;
+  status: 'success' | 'failed';
+  status_label: string;
+  trigger: 'auto' | 'manual';
+  trigger_label: string;
+  attachment: string;
+  error_message: string;
+  created_by: number | null;
+  created_by_name: string;
+  created_at: string;
 }
 
 export interface MockRule {

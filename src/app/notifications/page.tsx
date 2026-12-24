@@ -8,6 +8,7 @@ import {
   Webhook,
   Trash2,
   Send,
+  Pencil,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -46,12 +47,20 @@ const typeIcons: Record<string, typeof Mail> = {
 
 const eventOptions = ['执行完成', '执行失败'];
 
+const triggerOptions = [
+  { value: 'manual', label: '手动执行' },
+  { value: 'cron', label: '定时执行' },
+  { value: 'ci', label: 'CI 触发' },
+];
+
 const emptyForm = {
   type: 'webhook',
   name: '',
   target: '',
   webhook_url: '',
   events: ['执行完成', '执行失败'] as string[],
+  trigger_filter: [] as string[],
+  min_interval_minutes: 0,
   template: '',
   mention_owner: true,
   useProject: false,
@@ -68,7 +77,31 @@ export default function NotificationsPage() {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState(emptyForm);
+  const [editing, setEditing] = useState<NotificationChannel | null>(null);
   const channels = channelApi.data?.results ?? [];
+
+  const openCreate = () => {
+    setEditing(null);
+    setForm(emptyForm);
+    setOpen(true);
+  };
+
+  const openEdit = (channel: NotificationChannel) => {
+    setEditing(channel);
+    setForm({
+      type: channel.type,
+      name: channel.name,
+      target: channel.target,
+      webhook_url: channel.webhook_url,
+      events: channel.events ?? [],
+      trigger_filter: channel.trigger_filter ?? [],
+      min_interval_minutes: channel.min_interval_minutes ?? 0,
+      template: channel.template ?? '',
+      mention_owner: channel.mention_owner ?? true,
+      useProject: Boolean(channel.project),
+    });
+    setOpen(true);
+  };
 
   const toggleChannel = async (channel: NotificationChannel, enabled: boolean) => {
     try {
@@ -108,29 +141,38 @@ export default function NotificationsPage() {
     }
   };
 
-  const handleCreate = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setSaving(true);
     try {
-      await apiRequest('/notifications/', {
-        method: 'POST',
-        body: {
-          type: form.type,
-          name: form.name,
-          target: form.target,
-          webhook_url: form.webhook_url,
-          events: form.events,
-          template: form.template,
-          mention_owner: form.mention_owner,
-          project: form.useProject ? selectedId : null,
-        },
-      });
-      toast.success('通知渠道已创建');
+      const payload = {
+        type: form.type,
+        name: form.name,
+        target: form.target,
+        webhook_url: form.webhook_url,
+        events: form.events,
+        trigger_filter: form.trigger_filter,
+        min_interval_minutes: Number(form.min_interval_minutes) || 0,
+        template: form.template,
+        mention_owner: form.mention_owner,
+        project: form.useProject ? selectedId : null,
+      };
+      if (editing) {
+        await apiRequest(`/notifications/${editing.id}/`, {
+          method: 'PATCH',
+          body: payload,
+        });
+        toast.success('通知渠道已更新');
+      } else {
+        await apiRequest('/notifications/', { method: 'POST', body: payload });
+        toast.success('通知渠道已创建');
+      }
       setOpen(false);
+      setEditing(null);
       setForm(emptyForm);
       channelApi.refresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '创建失败');
+      toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
       setSaving(false);
     }
@@ -142,7 +184,7 @@ export default function NotificationsPage() {
         title="通知设置"
         description="配置执行结果通知渠道与触发事件"
         actions={
-          <Button size="sm" onClick={() => setOpen(true)}>
+          <Button size="sm" onClick={openCreate}>
             <Plus className="mr-1.5 h-3.5 w-3.5" />
             添加通知渠道
           </Button>
@@ -182,14 +224,36 @@ export default function NotificationsPage() {
                     <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
                       {channel.webhook_url || channel.target || '-'}
                     </p>
-                    <div className="mt-1 flex gap-1">
+                    <div className="mt-1 flex flex-wrap gap-1">
                       {channel.events.map((item) => (
                         <StatusBadge key={item} variant="info">
                           {item}
                         </StatusBadge>
                       ))}
+                      {channel.trigger_filter?.map((item) => (
+                        <span
+                          key={item}
+                          className="rounded bg-purple-50 px-1.5 py-0.5 text-[10px] text-purple-600"
+                        >
+                          {triggerOptions.find((option) => option.value === item)?.label ?? item}
+                        </span>
+                      ))}
+                      {(channel.min_interval_minutes ?? 0) > 0 && (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-600">
+                          静默 {channel.min_interval_minutes} 分钟
+                        </span>
+                      )}
                     </div>
                   </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => openEdit(channel)}
+                  >
+                    <Pencil className="mr-1 h-3 w-3" />
+                    编辑
+                  </Button>
                   <Button
                     variant="outline"
                     size="sm"
@@ -231,18 +295,19 @@ export default function NotificationsPage() {
       <div className="rounded-lg border border-slate-200 bg-white p-5">
         <h3 className="text-sm font-semibold text-slate-900">通知说明</h3>
         <ul className="mt-2 space-y-1 text-xs text-slate-500">
-          <li>· 执行完成后由 Celery 任务自动分发通知，失败会附带通过率与耗时统计。</li>
+          <li>· 自动通知默认关闭，避免每次执行都发邮件；可在「系统设置 → 通知设置」中按需开启。</li>
+          <li>· 需要某次结果时，在「执行报告」列表点击邮件图标，可发送到任意指定邮箱并附带 JUnit 附件。</li>
+          <li>· 渠道可限定触发方式与最短发送间隔，控制定时任务的通知频率。</li>
           <li>· 企业微信 / 钉钉使用 Markdown 消息格式，Webhook 渠道发送 JSON 事件。</li>
-          <li>· 邮件渠道需在 backend/.env 中配置 SMTP，未配置时使用控制台输出。</li>
         </ul>
       </div>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-h-[85vh] w-[min(560px,95vw)] max-w-none overflow-y-auto sm:max-w-none">
           <DialogHeader>
-            <DialogTitle>添加通知渠道</DialogTitle>
+            <DialogTitle>{editing ? '编辑通知渠道' : '添加通知渠道'}</DialogTitle>
           </DialogHeader>
-          <form className="space-y-4 pt-2" onSubmit={handleCreate}>
+          <form className="space-y-4 pt-2" onSubmit={handleSubmit}>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="text-sm font-medium text-slate-700">渠道类型</label>
@@ -311,6 +376,46 @@ export default function NotificationsPage() {
                 ))}
               </div>
             </div>
+            <div>
+              <label className="text-sm font-medium text-slate-700">触发方式（不勾选表示不限制）</label>
+              <div className="mt-1.5 flex flex-wrap gap-4">
+                {triggerOptions.map((option) => (
+                  <label
+                    key={option.value}
+                    className="flex items-center gap-2 text-sm text-slate-700"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={form.trigger_filter.includes(option.value)}
+                      onChange={(event) =>
+                        setForm({
+                          ...form,
+                          trigger_filter: event.target.checked
+                            ? [...form.trigger_filter, option.value]
+                            : form.trigger_filter.filter((item) => item !== option.value),
+                        })
+                      }
+                    />
+                    {option.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="text-sm font-medium text-slate-700">最短发送间隔（分钟）</label>
+              <Input
+                type="number"
+                min={0}
+                className="mt-1.5 w-40"
+                value={form.min_interval_minutes}
+                onChange={(event) =>
+                  setForm({ ...form, min_interval_minutes: Number(event.target.value) || 0 })
+                }
+              />
+              <p className="mt-1 text-[11px] text-slate-400">
+                0 表示不限制；设置为 30 时，同一渠道 30 分钟内只发一条，避免连续失败刷屏。
+              </p>
+            </div>
             <label className="flex items-center gap-2 text-sm text-slate-700">
               <input
                 type="checkbox"
@@ -343,7 +448,7 @@ export default function NotificationsPage() {
               />
               消息中提醒项目负责人
             </label>
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="sticky bottom-0 flex justify-end gap-2 border-t border-slate-100 bg-white pt-3">
               <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
                 取消
               </Button>

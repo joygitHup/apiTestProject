@@ -1,7 +1,11 @@
 """测试用例接口测试：AST 校验、复制、批量删除与快捷执行。"""
+import requests
+from django.test import SimpleTestCase
+
 from apps.datasets.models import DataSet
 from apps.executions.models import TestRun
 from apps.testcases.models import TestCase
+from engine.runtime import evaluate_assertion
 
 from tests.base import BaseAPITestCase
 
@@ -22,6 +26,37 @@ class TestCaseCrdTests(BaseAPITestCase):
         response = self.client.get(f"/api/v1/testcases/{self.case.id}/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["step_count"], 2)
+
+    def test_list_exposes_primary_api(self):
+        response = self.client.get("/api/v1/testcases/")
+        self.assertEqual(response.status_code, 200)
+        primary = response.json()["results"][0]["primary_api"]
+        self.assertEqual(primary["id"], self.login_api.id)
+        self.assertEqual(primary["path"], self.login_api.path)
+        self.assertEqual(primary["method"], "POST")
+
+    def test_filter_by_api_id(self):
+        """同一接口下的多条用例可以按接口筛选区分。"""
+        TestCase.objects.create(
+            project=self.project,
+            name="用户登录-密码错误",
+            module="认证模块",
+            steps=[{"name": "用户登录", "api_id": self.login_api.id, "path": "/api/v1/auth/login/"}],
+        )
+        TestCase.objects.create(
+            project=self.project,
+            name="查询订单-列表",
+            module="订单模块",
+            steps=[{"name": "查询订单", "api_id": self.orders_api.id, "path": "/api/v1/orders"}],
+        )
+        response = self.client.get(f"/api/v1/testcases/?api_id={self.login_api.id}")
+        self.assertEqual(response.status_code, 200)
+        names = {item["name"] for item in response.json()["results"]}
+        self.assertEqual(names, {"用户登录-正常流程", "用户登录-密码错误"})
+
+        response = self.client.get(f"/api/v1/testcases/?api_id={self.orders_api.id}")
+        names = {item["name"] for item in response.json()["results"]}
+        self.assertEqual(names, {"查询订单-列表"})
 
     def test_create_case_with_steps(self):
         response = self.client.post(
@@ -227,3 +262,67 @@ class TestCaseActionTests(BaseAPITestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 403)
+
+class OptionalAssertionTests(SimpleTestCase):
+    """skip_if_empty 断言：正向行跳过、异常行按各自文案校验。"""
+
+    def _response(self, status_code: int, body: str):
+        response = requests.Response()
+        response.status_code = status_code
+        response._content = body.encode("utf-8")
+        response.headers["Content-Type"] = "application/json"
+        return response
+
+    def test_skips_when_row_value_empty(self):
+        response = self._response(200, '{"access": "token"}')
+        assertion = {
+            "type": "jsonpath",
+            "expr": "$.message",
+            "op": "contains",
+            "expected": "{{expect_message}}",
+            "skip_if_empty": True,
+        }
+        passed, detail = evaluate_assertion(
+            assertion, response, 10, {"expect_message": ""}, {"expect_message": ""}
+        )
+        self.assertTrue(passed, detail)
+
+    def test_skips_when_row_field_missing(self):
+        response = self._response(200, '{"access": "token"}')
+        assertion = {
+            "type": "jsonpath",
+            "expr": "$.message",
+            "op": "contains",
+            "expected": "{{expect_message}}",
+            "skip_if_empty": True,
+        }
+        passed, detail = evaluate_assertion(assertion, response, 10, {}, {"username": "admin"})
+        self.assertTrue(passed, detail)
+
+    def test_checks_message_when_row_value_present(self):
+        body = '{"code": 401, "message": "No active account found with the given credentials"}'
+        assertion = {
+            "type": "jsonpath",
+            "expr": "$.message",
+            "op": "contains",
+            "expected": "{{expect_message}}",
+            "skip_if_empty": True,
+        }
+        passed, _ = evaluate_assertion(
+            assertion,
+            self._response(401, body),
+            10,
+            {},
+            {"expect_message": "No active account"},
+        )
+        self.assertTrue(passed)
+
+        passed, detail = evaluate_assertion(
+            assertion,
+            self._response(401, body),
+            10,
+            {},
+            {"expect_message": "密码错误"},
+        )
+        self.assertFalse(passed)
+        self.assertIn("期望", detail)

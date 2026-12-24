@@ -26,6 +26,14 @@ class TestCaseViewSet(BaseModelViewSet):
     ]
     ordering_fields = ["created_at", "updated_at", "name", "priority", "last_run_at"]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        # 按接口筛选：匹配首个步骤引用的接口
+        api_id = self.request.query_params.get("api_id")
+        if api_id and str(api_id).isdigit():
+            queryset = queryset.filter(steps__0__api_id=int(api_id))
+        return queryset
+
     def get_required_capability(self) -> str:
         if self.action in {"run", "bulk_run"}:
             return "run:execute"

@@ -13,6 +13,8 @@ import {
   Pencil,
   Copy,
   Power,
+  X,
+  HelpCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -58,6 +60,8 @@ interface ExtraAssertionForm {
   expr: string;
   op: string;
   expected: string;
+  /** 期望值为空时跳过（对应引擎的 skip_if_empty） */
+  skipIfEmpty?: boolean;
 }
 
 interface ExtractForm {
@@ -76,6 +80,8 @@ interface StepForm {
   body: string;
   expectedStatus: string;
   expectedContains: string;
+  /** 期望错误文案（按数据行取值，空则跳过校验，用于正/反向行共用断言） */
+  expectedMessage: string;
   assertions: ExtraAssertionForm[];
   extracts: ExtractForm[];
   waitBefore: string;
@@ -96,6 +102,7 @@ const emptyStep = (): StepForm => ({
   body: '',
   expectedStatus: '200',
   expectedContains: '',
+  expectedMessage: '',
   assertions: [],
   extracts: [],
   waitBefore: '',
@@ -148,6 +155,7 @@ export default function TestCasesPage() {
   const [running, setRunning] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [apiFilter, setApiFilter] = useState<number | null>(null);
 
   const query = useMemo(() => {
     const params = new URLSearchParams({
@@ -156,10 +164,15 @@ export default function TestCasesPage() {
     });
     if (selectedId) params.set('project', String(selectedId));
     if (search) params.set('search', search);
+    if (apiFilter) params.set('api_id', String(apiFilter));
     return `/testcases/?${params.toString()}`;
-  }, [selectedId, page, pageSize, search]);
+  }, [selectedId, page, pageSize, search, apiFilter]);
 
   const caseApi = useApi<Paginated<TestCase>>(selectedId ? query : null);
+  // 命名辅助：项目内全部用例（用于重名与同接口用例提示）
+  const allCaseApi = useApi<Paginated<TestCase>>(
+    selectedId ? `/testcases/?project=${selectedId}&page_size=200` : null
+  );
   const apiList = useApi<Paginated<ApiDefinition>>(
     selectedId ? `/apis/?project=${selectedId}&page_size=200` : null
   );
@@ -170,10 +183,22 @@ export default function TestCasesPage() {
     selectedId ? `/datasets/?project=${selectedId}&page_size=200` : null
   );
   const cases = caseApi.data?.results ?? [];
+  const allCases = allCaseApi.data?.results ?? [];
   const apis = apiList.data?.results ?? [];
   const environments = envList.data?.results ?? [];
   const datasets = datasetList.data?.results ?? [];
   const activeDataset = datasets.find((item) => String(item.id) === dataSetId);
+
+  // 命名辅助：重名检测与同接口已有用例（用于区分同接口的多条用例）
+  const formApiId = steps[0]?.apiId ? Number(steps[0].apiId) : null;
+  const sameApiCases = formApiId
+    ? allCases.filter((item) => item.primary_api?.id === formApiId && item.id !== editingId)
+    : [];
+  const duplicateCase = form.name.trim()
+    ? allCases.find(
+        (item) => item.name.trim() === form.name.trim() && item.id !== editingId
+      )
+    : undefined;
 
   const updateStep = (index: number, patch: Partial<StepForm>) => {
     setSteps((prev) => prev.map((step, i) => (i === index ? { ...step, ...patch } : step)));
@@ -181,10 +206,11 @@ export default function TestCasesPage() {
 
   // 筛选与分页写入 URL，刷新或分享链接后可恢复
   useEffect(() => {
-    const params = readUrlParams(['search', 'page', 'page_size']);
+    const params = readUrlParams(['search', 'page', 'page_size', 'api_id']);
     if (params.search) setSearch(params.search);
     if (params.page) setPage(Number(params.page));
     if (params.page_size) setPageSize(Number(params.page_size));
+    if (params.api_id) setApiFilter(Number(params.api_id));
   }, []);
 
   useEffect(() => {
@@ -192,8 +218,9 @@ export default function TestCasesPage() {
       search,
       page: page > 1 ? page : '',
       page_size: pageSize,
+      api_id: apiFilter ? apiFilter : '',
     });
-  }, [search, page, pageSize]);
+  }, [search, page, pageSize, apiFilter]);
 
   const openCreate = () => {
     setEditingId(null);
@@ -249,19 +276,37 @@ export default function TestCasesPage() {
                 ?.expected as number | undefined) ?? 200
             ),
             expectedContains: String(
-              step.assertions?.find((assertion) => assertion.type === 'contains')
-                ?.expected ?? ''
+              step.assertions?.find(
+                (assertion) => assertion.type === 'contains' && !assertion.skip_if_empty
+              )?.expected ?? ''
             ),
+            expectedMessage: (() => {
+              // 错误文案断言：响应体 $.message 上的可跳过断言（兼容历史 jsonpath 写法）
+              const target = step.assertions?.find(
+                (assertion) =>
+                  assertion.skip_if_empty &&
+                  (assertion.type === 'contains' ||
+                    (assertion.type === 'jsonpath' && String(assertion.expr ?? '') === '$.message'))
+              );
+              return String(target?.expected ?? '');
+            })(),
             assertions: (step.assertions ?? [])
-              .filter((assertion) =>
-                [
-                  'jsonpath',
-                  'header',
-                  'response_time',
-                  'json_schema',
-                  'regex',
-                  'xpath',
-                ].includes(assertion.type)
+              .filter(
+                (assertion) =>
+                  [
+                    'jsonpath',
+                    'header',
+                    'response_time',
+                    'json_schema',
+                    'regex',
+                    'xpath',
+                  ].includes(assertion.type) &&
+                  // 错误文案断言由独立输入框维护，避免重复渲染丢失 skip_if_empty
+                  !(
+                    assertion.skip_if_empty &&
+                    assertion.type === 'jsonpath' &&
+                    String(assertion.expr ?? '') === '$.message'
+                  )
               )
               .map((assertion) => ({
                 type: assertion.type as ExtraAssertionForm['type'],
@@ -273,6 +318,7 @@ export default function TestCasesPage() {
                     : assertion.expected === undefined
                       ? ''
                       : String(assertion.expected),
+                skipIfEmpty: Boolean(assertion.skip_if_empty),
               })),
             extracts: (step.extract ?? []).map((rule) => ({
               name: rule.name,
@@ -340,6 +386,7 @@ export default function TestCasesPage() {
               type: item.type,
               op: item.op || 'eq',
               expected: toValue(item.expected.trim()),
+              ...(item.skipIfEmpty ? { skip_if_empty: true } : {}),
               ...(item.type === 'header'
                 ? { name: item.expr.trim() }
                 : item.type === 'jsonpath'
@@ -402,6 +449,17 @@ export default function TestCasesPage() {
                     type: 'contains' as const,
                     op: 'contains',
                     expected: step.expectedContains.trim(),
+                  },
+                ]
+              : []),
+            ...(step.expectedMessage.trim()
+              ? [
+                  {
+                    type: 'jsonpath' as const,
+                    expr: '$.message',
+                    op: 'contains',
+                    expected: step.expectedMessage.trim(),
+                    skip_if_empty: true,
                   },
                 ]
               : []),
@@ -474,6 +532,7 @@ export default function TestCasesPage() {
       setDataDriven(false);
       setDataSetId('');
       caseApi.refresh();
+      allCaseApi.refresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -607,6 +666,26 @@ export default function TestCasesPage() {
             className="pl-9"
           />
         </div>
+        {apiFilter && (
+          <span className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-700">
+            <span className="font-mono">
+              {apis.find((api) => api.id === apiFilter)?.method}{' '}
+              {apis.find((api) => api.id === apiFilter)?.path ?? `接口 #${apiFilter}`}
+            </span>
+            的用例
+            <button
+              type="button"
+              title="清除接口筛选"
+              onClick={() => {
+                setApiFilter(null);
+                setPage(1);
+              }}
+              className="text-blue-400 hover:text-blue-700"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        )}
         {selectedIds.length > 0 && (
           <Button
             variant="outline"
@@ -646,6 +725,7 @@ export default function TestCasesPage() {
                   />
                 </th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">用例名称</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">关联接口</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">模块</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">步骤</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">优先级</th>
@@ -726,6 +806,31 @@ export default function TestCasesPage() {
                       )}
                     </td>
                     <td className="px-4 py-2.5 text-xs text-slate-500">{item.module}</td>
+                    <td className="max-w-[220px] px-4 py-2.5">
+                      {item.primary_api ? (
+                        <button
+                          type="button"
+                          title={`${item.primary_api.method} ${item.primary_api.path} · 点击只看该接口的用例`}
+                          onClick={() => {
+                            setApiFilter(item.primary_api!.id);
+                            setPage(1);
+                          }}
+                          className="w-full text-left"
+                        >
+                          <span className="block font-mono text-[11px] text-slate-600 hover:text-blue-600">
+                            <span className="mr-1 font-bold text-slate-400">
+                              {item.primary_api.method}
+                            </span>
+                            <span className="truncate">{item.primary_api.path}</span>
+                          </span>
+                          <span className="block truncate text-[10px] text-slate-400">
+                            {item.primary_api.name}
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-slate-300">未关联</span>
+                      )}
+                    </td>
                     <td className="px-4 py-2.5 text-xs text-slate-500">{item.step_count}</td>
                     <td className="px-4 py-2.5">
                       <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${priorityColors[item.priority]}`}>
@@ -823,7 +928,7 @@ export default function TestCasesPage() {
       )}
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
+        <DialogContent className="max-h-[85vh] w-[min(1120px,95vw)] max-w-none overflow-y-auto sm:max-w-none">
           <DialogHeader>
             <DialogTitle>{editingId ? '编辑测试用例' : '新建测试用例'}</DialogTitle>
           </DialogHeader>
@@ -838,6 +943,21 @@ export default function TestCasesPage() {
                   onChange={(event) => setForm({ ...form, name: event.target.value })}
                   required
                 />
+                {duplicateCase && (
+                  <p className="mt-1 text-[11px] text-red-500">
+                    名称已存在，建议加场景后缀区分，如「-密码错误」「-未登录」「-参数缺失」
+                  </p>
+                )}
+                {sameApiCases.length > 0 && (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    同接口已有 {sameApiCases.length} 条：
+                    {sameApiCases
+                      .slice(0, 3)
+                      .map((item) => item.name)
+                      .join('、')}
+                    {sameApiCases.length > 3 ? ' 等' : ''}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="text-sm font-medium text-slate-700">所属模块</label>
@@ -1040,6 +1160,14 @@ export default function TestCasesPage() {
                         updateStep(index, { expectedContains: event.target.value })
                       }
                     />
+                    <Input
+                      placeholder="错误文案断言（可选）：如 {{expect_message}}，该行无值时自动跳过"
+                      className="mt-2 h-7 text-xs"
+                      value={step.expectedMessage}
+                      onChange={(event) =>
+                        updateStep(index, { expectedMessage: event.target.value })
+                      }
+                    />
                     <textarea
                       className="mt-2 h-16 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
                       placeholder='请求体 JSON（可选），支持 {{变量}} 占位'
@@ -1104,6 +1232,15 @@ export default function TestCasesPage() {
                       >
                         + 断言
                       </button>
+                      <a
+                        href="/help#assertion"
+                        target="_blank"
+                        rel="noreferrer"
+                        title="查看断言使用说明"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-slate-300 text-slate-400 hover:border-blue-400 hover:text-blue-600"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5" />
+                      </a>
                       <button
                         type="button"
                         onClick={() =>
@@ -1122,6 +1259,15 @@ export default function TestCasesPage() {
                       >
                         + 变量提取
                       </button>
+                      <a
+                        href="/help#extract"
+                        target="_blank"
+                        rel="noreferrer"
+                        title="查看变量提取使用说明"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-slate-300 text-slate-400 hover:border-blue-400 hover:text-blue-600"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5" />
+                      </a>
                       <span className="text-[10px] text-slate-400">
                         提取的变量可在后续步骤用 {'{{变量名}}'} 引用
                       </span>
@@ -1129,7 +1275,18 @@ export default function TestCasesPage() {
 
                     {step.assertions.length > 0 && (
                       <div className="mt-2 space-y-1.5 rounded border border-slate-200 bg-white p-2">
-                        <p className="text-[11px] font-medium text-slate-500">高级断言</p>
+                        <p className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                          高级断言
+                          <a
+                            href="/help#assertion"
+                            target="_blank"
+                            rel="noreferrer"
+                            title="查看断言使用说明"
+                            className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-300 text-slate-400 hover:border-blue-400 hover:text-blue-600"
+                          >
+                            <HelpCircle className="h-3 w-3" />
+                          </a>
+                        </p>
                         {step.assertions.map((assertion, assertionIndex) => (
                           <div key={assertionIndex} className="flex items-center gap-1.5">
                             <select
@@ -1242,7 +1399,18 @@ export default function TestCasesPage() {
 
                     {step.extracts.length > 0 && (
                       <div className="mt-2 space-y-1.5 rounded border border-slate-200 bg-white p-2">
-                        <p className="text-[11px] font-medium text-slate-500">变量提取</p>
+                        <p className="flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                          变量提取
+                          <a
+                            href="/help#extract"
+                            target="_blank"
+                            rel="noreferrer"
+                            title="查看变量提取使用说明"
+                            className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-300 text-slate-400 hover:border-blue-400 hover:text-blue-600"
+                          >
+                            <HelpCircle className="h-3 w-3" />
+                          </a>
+                        </p>
                         {step.extracts.map((rule, ruleIndex) => (
                           <div key={ruleIndex} className="flex items-center gap-1.5">
                             <Input

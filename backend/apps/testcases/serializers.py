@@ -61,6 +61,7 @@ class TestCaseSerializer(serializers.ModelSerializer):
     project_name = serializers.CharField(source="project.name", read_only=True)
     data_set_name = serializers.CharField(source="data_set.name", read_only=True)
     step_count = serializers.IntegerField(read_only=True)
+    primary_api = serializers.SerializerMethodField()
 
     class Meta:
         model = TestCase
@@ -87,6 +88,7 @@ class TestCaseSerializer(serializers.ModelSerializer):
             "owner_detail",
             "version",
             "step_count",
+            "primary_api",
             "review_status",
             "reviewed_by",
             "reviewed_by_name",
@@ -112,6 +114,25 @@ class TestCaseSerializer(serializers.ModelSerializer):
 
     def validate_steps(self, value):
         return validate_step_list(value, "步骤")
+
+    def get_primary_api(self, obj):
+        """首个引用接口的步骤对应的接口信息，用于列表区分同接口下的多条用例。"""
+        from apps.apis.models import ApiDefinition
+
+        cache = self.context.setdefault("_primary_api_cache", {})
+        for step in obj.steps or []:
+            api_id = step.get("api_id") if isinstance(step, dict) else None
+            if not api_id:
+                continue
+            key = int(api_id)
+            if key not in cache:
+                cache[key] = (
+                    ApiDefinition.objects.filter(pk=key)
+                    .values("id", "name", "method", "path")
+                    .first()
+                )
+            return cache[key]
+        return None
 
     def validate_setup_steps(self, value):
         return validate_step_list(value, "前置步骤")

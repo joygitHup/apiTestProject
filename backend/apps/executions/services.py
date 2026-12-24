@@ -1,6 +1,8 @@
 """执行记录创建与入队。"""
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+
 from django.utils import timezone
 
 from apps.executions.models import CaseResult, TestRun
@@ -137,6 +139,52 @@ def create_single_case_run(
         name=case.name,
         options=_build_options(),
     )
+
+
+def build_junit_xml(run: TestRun) -> bytes:
+    """生成 JUnit XML 内容，供下载导出与邮件附件复用。"""
+    results = list(run.case_results.all().order_by("order", "id"))
+    failures = sum(1 for item in results if item.status == CaseResult.Status.FAILED)
+    errors = sum(1 for item in results if item.status == CaseResult.Status.ERROR)
+    skipped = sum(1 for item in results if item.status == CaseResult.Status.SKIPPED)
+
+    suite = ET.Element(
+        "testsuite",
+        {
+            "name": run.code,
+            "tests": str(len(results)),
+            "failures": str(failures),
+            "errors": str(errors),
+            "skipped": str(skipped),
+            "time": f"{run.duration_ms / 1000:.3f}",
+            "timestamp": (run.started_at or run.created_at).isoformat(),
+        },
+    )
+    for item in results:
+        node = ET.SubElement(
+            suite,
+            "testcase",
+            {
+                "classname": item.module or "未分组",
+                "name": item.case_name,
+                "time": f"{item.duration_ms / 1000:.3f}",
+            },
+        )
+        if item.status == CaseResult.Status.FAILED:
+            child = ET.SubElement(
+                node, "failure", {"message": (item.error_message or "")[:500]}
+            )
+            child.text = item.error_message or ""
+        elif item.status == CaseResult.Status.ERROR:
+            child = ET.SubElement(
+                node, "error", {"message": (item.error_message or "")[:500]}
+            )
+            child.text = item.error_message or ""
+        elif item.status == CaseResult.Status.SKIPPED:
+            ET.SubElement(node, "skipped")
+    root = ET.Element("testsuites")
+    root.append(suite)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def enqueue_run(run: TestRun) -> TestRun:

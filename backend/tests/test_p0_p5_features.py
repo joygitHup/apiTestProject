@@ -590,6 +590,10 @@ class CollaborationTests(BaseAPITestCase):
         return run
 
     def test_notification_template_and_owner_mention(self):
+        SystemSetting.objects.create(
+            key="notification",
+            value={"notify_on_success": False, "notify_on_failure": True},
+        )
         channel = NotificationChannel.objects.create(
             type=NotificationChannel.Type.EMAIL,
             name="邮件通知",

@@ -4,7 +4,6 @@ import io
 import json
 import mimetypes
 import time
-import xml.etree.ElementTree as ET
 from datetime import timedelta
 from hmac import compare_digest
 
@@ -29,7 +28,7 @@ from apps.executions.serializers import (
     TestRunDetailSerializer,
     TestRunSerializer,
 )
-from apps.executions.services import create_run, enqueue_run
+from apps.executions.services import build_junit_xml, create_run, enqueue_run
 from apps.executions.status import (
     get_run_status,
     request_cancel,
@@ -299,55 +298,76 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
     def junit(self, request, pk=None):
         """导出 JUnit XML，供 Jenkins 等 CI 平台解析测试结果。"""
         run = self.get_object()
-        results = list(run.case_results.all().order_by("order", "id"))
-        failures = sum(1 for item in results if item.status == CaseResult.Status.FAILED)
-        errors = sum(1 for item in results if item.status == CaseResult.Status.ERROR)
-        skipped = sum(1 for item in results if item.status == CaseResult.Status.SKIPPED)
-
-        suite = ET.Element(
-            "testsuite",
-            {
-                "name": run.code,
-                "tests": str(len(results)),
-                "failures": str(failures),
-                "errors": str(errors),
-                "skipped": str(skipped),
-                "time": f"{run.duration_ms / 1000:.3f}",
-                "timestamp": (run.started_at or run.created_at).isoformat(),
-            },
-        )
-        for item in results:
-            node = ET.SubElement(
-                suite,
-                "testcase",
-                {
-                    "classname": item.module or "未分组",
-                    "name": item.case_name,
-                    "time": f"{item.duration_ms / 1000:.3f}",
-                },
-            )
-            if item.status == CaseResult.Status.FAILED:
-                child = ET.SubElement(
-                    node, "failure", {"message": (item.error_message or "")[:500]}
-                )
-                child.text = item.error_message or ""
-            elif item.status == CaseResult.Status.ERROR:
-                child = ET.SubElement(
-                    node, "error", {"message": (item.error_message or "")[:500]}
-                )
-                child.text = item.error_message or ""
-            elif item.status == CaseResult.Status.SKIPPED:
-                ET.SubElement(node, "skipped")
-        root = ET.Element("testsuites")
-        root.append(suite)
-        content = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         return HttpResponse(
-            content,
+            build_junit_xml(run),
             content_type="application/xml; charset=utf-8",
             headers={
                 "Content-Disposition": f'attachment; filename="{run.code}_junit.xml"'
             },
         )
+
+    @action(detail=True, methods=["post"], url_path="notify")
+    def notify(self, request, pk=None):
+        """手动把本次执行结果发送到指定邮箱，不触发自动派发逻辑。"""
+        from apps.notifications.models import NotificationChannel
+        from apps.notifications.services import send_run_notification
+
+        run = self.get_object()
+        payload = request.data or {}
+        channel = None
+        channel_id = payload.get("channel_id")
+        if channel_id:
+            channel = NotificationChannel.objects.filter(id=channel_id).first()
+            if channel is None:
+                return Response(
+                    {"message": "通知渠道不存在"}, status=status.HTTP_404_NOT_FOUND
+                )
+        try:
+            result = send_run_notification(
+                run,
+                payload.get("recipients"),
+                channel=channel,
+                failed_only=bool(payload.get("failed_only")),
+                attach_junit=bool(payload.get("attach_junit")),
+                subject=str(payload.get("subject") or ""),
+                user=request.user,
+            )
+        except ValueError as exc:
+            return Response({"message": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as exc:  # noqa: BLE001
+            return Response(
+                {"message": f"邮件发送失败: {exc}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        self.log_action(
+            action="手动发送执行结果邮件",
+            action_code="notify",
+            target_type="test_run",
+            target_name=run.code,
+            detail={
+                "recipients": result["recipients"],
+                "attachment": result["attachment"],
+            },
+        )
+        return Response(
+            {
+                "ok": True,
+                "message": f"已发送至 {len(result['recipients'])} 个邮箱",
+                "recipients": result["recipients"],
+                "subject": result["subject"],
+                "attachment": result["attachment"],
+            }
+        )
+
+    @action(detail=True, methods=["get"], url_path="notifications")
+    def notifications(self, request, pk=None):
+        """本次执行的邮件发送记录（含手动发送与自动派发）。"""
+        from apps.notifications.models import NotificationLog
+        from apps.notifications.serializers import NotificationLogSerializer
+
+        run = self.get_object()
+        rows = NotificationLog.objects.filter(run=run).order_by("-created_at")[:50]
+        return Response(NotificationLogSerializer(rows, many=True).data)
 
     @action(detail=True, methods=["get"], url_path="compare")
     def compare(self, request, pk=None):

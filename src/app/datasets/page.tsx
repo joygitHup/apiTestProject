@@ -74,6 +74,10 @@ export default function DataSetsPage() {
   const [editingCell, setEditingCell] = useState<{ rowId: number; column: string } | null>(null);
   const [cellDraft, setCellDraft] = useState('');
   const [rowSaving, setRowSaving] = useState(false);
+  const [rowOpen, setRowOpen] = useState(false);
+  const [rowMode, setRowMode] = useState<'fields' | 'json'>('fields');
+  const [rowFields, setRowFields] = useState<Array<{ key: string; value: string }>>([]);
+  const [rowJson, setRowJson] = useState('');
   const [rowsPage, setRowsPage] = useState(1);
   const [importMode, setImportMode] = useState<ImportMode>('replace');
   const [mergeKey, setMergeKey] = useState('');
@@ -265,15 +269,77 @@ export default function DataSetsPage() {
     }
   };
 
-  const handleAddRow = async () => {
+  const openAddRow = () => {
     if (!activeId) return;
+    setRowMode('fields');
+    // 以现有列为骨架；数据集还没有列时留一个空字段，便于自定义字段名
+    setRowFields(
+      columns.length > 0
+        ? columns.map((column) => ({ key: column, value: '' }))
+        : [{ key: '', value: '' }]
+    );
+    setRowJson('');
+    setRowOpen(true);
+  };
+
+  /** 字段值按字面量推断类型：数字 / 布尔 / null 还原，其余按文本保存 */
+  const inferValue = (text: string): unknown => {
+    const trimmed = text.trim();
+    if (trimmed === '') return '';
+    if (trimmed === 'null') return null;
+    if (trimmed === 'true') return true;
+    if (trimmed === 'false') return false;
+    if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+    return text;
+  };
+
+  const handleCreateRows = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!activeId) return;
+
+    let payloads: Array<Record<string, unknown>> = [];
+    if (rowMode === 'json') {
+      try {
+        const parsed = JSON.parse(rowJson || 'null');
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        payloads = list.filter(
+          (item) => item && typeof item === 'object' && !Array.isArray(item)
+        ) as Array<Record<string, unknown>>;
+        if (payloads.length === 0) throw new Error('请粘贴 JSON 对象或对象数组');
+      } catch (err) {
+        toast.error(
+          err instanceof SyntaxError
+            ? 'JSON 格式不正确'
+            : err instanceof Error
+              ? err.message
+              : 'JSON 解析失败'
+        );
+        return;
+      }
+    } else {
+      const data: Record<string, unknown> = {};
+      rowFields.forEach((field) => {
+        const key = field.key.trim();
+        if (!key) return;
+        data[key] = inferValue(field.value);
+      });
+      if (Object.keys(data).length === 0) {
+        toast.error('请至少填写一个字段名');
+        return;
+      }
+      payloads = [data];
+    }
+
     setRowSaving(true);
     try {
-      await apiRequest(`/datasets/${activeId}/rows/`, {
-        method: 'POST',
-        body: { data: {} },
-      });
-      toast.success('已新增一行，点击单元格填写内容');
+      for (const data of payloads) {
+        await apiRequest(`/datasets/${activeId}/rows/`, {
+          method: 'POST',
+          body: { data },
+        });
+      }
+      toast.success(`已新增 ${payloads.length} 行数据`);
+      setRowOpen(false);
       previewApi.refresh();
       datasetApi.refresh();
     } catch (err) {
@@ -485,14 +551,14 @@ export default function DataSetsPage() {
                     {active ? `${active.name} · 共 ${active.rows_count} 行` : '请选择数据集'}
                   </p>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    点击单元格直接编辑，回车保存、Esc 取消
+                    点击单元格直接编辑，回车保存、Esc 取消；新增行可一次填写多个字段
                   </p>
                 </div>
                 <Button
                   variant="outline"
                   size="sm"
                   className="h-7 shrink-0 text-xs"
-                  onClick={handleAddRow}
+                  onClick={openAddRow}
                   disabled={!activeId || rowSaving || !canWrite}
                 >
                   <Plus className="mr-1 h-3 w-3" />
@@ -505,7 +571,7 @@ export default function DataSetsPage() {
             ) : previewApi.error ? (
               <ErrorState message={previewApi.error} onRetry={previewApi.refresh} />
             ) : rows.length === 0 ? (
-              <EmptyState message="暂无数据" hint="点击右上角导入数据" />
+              <EmptyState message="暂无数据" hint="点击右上角「新增行」手工录入，或导入数据" />
             ) : (
               <div className="max-h-96 overflow-auto">
                 <table className="w-full text-xs">
@@ -746,6 +812,108 @@ export default function DataSetsPage() {
               </Button>
               <Button type="submit" size="sm" disabled={saving}>
                 {saving ? '导入中...' : '导入'}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={rowOpen} onOpenChange={setRowOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>新增数据行</DialogTitle>
+          </DialogHeader>
+          <form className="space-y-4 pt-2" onSubmit={handleCreateRows}>
+            <div className="flex items-center gap-1 rounded-md bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setRowMode('fields')}
+                className={`flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                  rowMode === 'fields' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'
+                }`}
+              >
+                按字段填写
+              </button>
+              <button
+                type="button"
+                onClick={() => setRowMode('json')}
+                className={`flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                  rowMode === 'json' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'
+                }`}
+              >
+                粘贴 JSON
+              </button>
+            </div>
+
+            {rowMode === 'fields' ? (
+              <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                {rowFields.map((field, index) => (
+                  <div key={index} className="flex items-center gap-2">
+                    <Input
+                      className="h-8 w-40 font-mono text-xs"
+                      placeholder="字段名"
+                      value={field.key}
+                      onChange={(event) => {
+                        const next = [...rowFields];
+                        next[index] = { ...field, key: event.target.value };
+                        setRowFields(next);
+                      }}
+                    />
+                    <Input
+                      className="h-8 flex-1 font-mono text-xs"
+                      placeholder="字段值"
+                      value={field.value}
+                      onChange={(event) => {
+                        const next = [...rowFields];
+                        next[index] = { ...field, value: event.target.value };
+                        setRowFields(next);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      title="移除该字段"
+                      onClick={() => setRowFields(rowFields.filter((_, i) => i !== index))}
+                      className="rounded p-1 text-slate-300 hover:bg-red-50 hover:text-red-500"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setRowFields([...rowFields, { key: '', value: '' }])}
+                >
+                  <Plus className="mr-1 h-3 w-3" />
+                  添加字段
+                </Button>
+                <p className="text-[11px] text-slate-400">
+                  字段名可自由填写，不受已有列限制；数字、true/false、null 会按对应类型保存，其余按文本。
+                  需要嵌套对象或数组请用「粘贴 JSON」。
+                </p>
+              </div>
+            ) : (
+              <div>
+                <textarea
+                  className="h-56 w-full rounded-md border border-slate-200 p-3 font-mono text-xs outline-none focus:border-blue-400"
+                  placeholder={'{"username": "testuser01", "age": 18, "vip": true}\n\n也支持对象数组一次插入多行：\n[{"username": "a"}, {"username": "b"}]'}
+                  value={rowJson}
+                  onChange={(event) => setRowJson(event.target.value)}
+                />
+                <p className="mt-1 text-[11px] text-slate-400">
+                  支持单个 JSON 对象或对象数组，数组会按顺序逐行插入
+                </p>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setRowOpen(false)}>
+                取消
+              </Button>
+              <Button type="submit" size="sm" disabled={rowSaving}>
+                {rowSaving ? '保存中...' : '保存记录'}
               </Button>
             </div>
           </form>

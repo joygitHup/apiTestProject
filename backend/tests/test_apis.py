@@ -156,6 +156,105 @@ class SwaggerImportTests(BaseAPITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("paths", response.json()["message"])
 
+    def test_import_groups_by_tag_by_default(self):
+        self.client.post(
+            "/api/v1/apis/import-swagger/",
+            {"project": self.project.id, "spec": self._spec()},
+            format="json",
+        )
+        self.assertEqual(
+            ApiDefinition.objects.filter(
+                project=self.project, group="售后模块"
+            ).count(),
+            2,
+        )
+
+    def test_import_groups_by_path_when_tag_missing(self):
+        spec = {
+            "paths": {
+                "/api/v1/users/{id}/": {"get": {"summary": "用户详情"}},
+                "/api/v1/orders/": {"get": {"summary": "订单列表"}},
+                "/health": {"get": {"summary": "健康检查"}},
+            }
+        }
+        response = self.client.post(
+            "/api/v1/apis/import-swagger/",
+            {"project": self.project.id, "spec": spec, "group_by": "auto"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        groups = dict(
+            ApiDefinition.objects.filter(project=self.project).values_list(
+                "path", "group"
+            )
+        )
+        self.assertEqual(groups["/api/v1/users/{id}/"], "users")
+        self.assertEqual(groups["/api/v1/orders/"], "orders")
+        self.assertEqual(groups["/health"], "health")
+
+    def test_import_group_by_path_ignores_noisy_tags(self):
+        spec = {
+            "paths": {
+                "/api/v1/refunds/": {
+                    "get": {"summary": "退款列表", "tags": ["v1"]},
+                }
+            }
+        }
+        self.client.post(
+            "/api/v1/apis/import-swagger/",
+            {"project": self.project.id, "spec": spec, "group_by": "auto"},
+            format="json",
+        )
+        self.assertEqual(
+            ApiDefinition.objects.get(project=self.project, path="/api/v1/refunds/").group,
+            "refunds",
+        )
+
+    def test_import_group_by_none_falls_into_default(self):
+        self.client.post(
+            "/api/v1/apis/import-swagger/",
+            {"project": self.project.id, "spec": self._spec(), "group_by": "none"},
+            format="json",
+        )
+        self.assertEqual(
+            ApiDefinition.objects.filter(
+                project=self.project, group="默认分组"
+            ).count(),
+            2,
+        )
+
+    def test_reclassify_updates_existing_groups(self):
+        ApiDefinition.objects.create(
+            project=self.project,
+            name="用户列表",
+            method="GET",
+            path="/api/v1/users/",
+            group="默认分组",
+            tags=[],
+        )
+        ApiDefinition.objects.create(
+            project=self.project,
+            name="退款列表",
+            method="GET",
+            path="/api/v1/refunds/",
+            group="默认分组",
+            tags=["售后模块"],
+        )
+        response = self.client.post(
+            "/api/v1/apis/reclassify/",
+            {"project": self.project.id, "group_by": "auto"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        # 基线用例数据里也可能有需要归类的接口，这里只要求至少覆盖本次新建的两条
+        self.assertGreaterEqual(response.json()["updated"], 2)
+        self.assertEqual(
+            ApiDefinition.objects.get(path="/api/v1/users/").group, "users"
+        )
+        self.assertEqual(
+            ApiDefinition.objects.get(path="/api/v1/refunds/").group, "售后模块"
+        )
+
     def test_import_into_missing_project(self):
         response = self.client.post(
             "/api/v1/apis/import-swagger/",

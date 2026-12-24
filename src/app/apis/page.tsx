@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState, useEffect } from 'react';
-import { Plus, Search, Upload, Code2, Pencil, Trash2, Play } from 'lucide-react';
+import { Plus, Search, Upload, Code2, Pencil, Trash2, Play, FolderTree } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { EmptyState, ErrorState, LoadingState } from '@/components/data-state';
@@ -36,6 +36,15 @@ const methodTextColors: Record<string, string> = {
   DELETE: 'text-red-500',
   PATCH: 'text-purple-600',
 };
+
+type GroupBy = 'auto' | 'tag' | 'path' | 'none';
+
+const groupByOptions: Array<{ value: GroupBy; label: string; hint: string }> = [
+  { value: 'auto', label: '智能归类', hint: 'Swagger 标签优先，标签缺失时按路径首段推断' },
+  { value: 'tag', label: '按 Swagger 标签', hint: '取接口第一个有意义的 tag 作为模块名' },
+  { value: 'path', label: '按路径首段', hint: '如 /api/v1/users/{id} → users' },
+  { value: 'none', label: '不归类', hint: '全部归入「默认分组」，之后手工调整' },
+];
 
 const emptyForm = {
   name: '',
@@ -81,6 +90,8 @@ export default function ApisPage() {
   const [detail, setDetail] = useState<ApiDefinition | null>(null);
   const [form, setForm] = useState(emptyForm);
   const [importMode, setImportMode] = useState<'url' | 'json'>('url');
+  const [groupBy, setGroupBy] = useState<GroupBy>('auto');
+  const [reclassifying, setReclassifying] = useState(false);
   const [swaggerUrl, setSwaggerUrl] = useState('http://127.0.0.1:8000/api/docs/');
   const [swaggerText, setSwaggerText] = useState('');
   const [debugTarget, setDebugTarget] = useState<ApiDefinition | null>(null);
@@ -229,12 +240,12 @@ export default function ApisPage() {
     if (!selectedId) return;
     setSaving(true);
     try {
-      let body: { project: number; spec?: unknown; url?: string };
+      let body: { project: number; spec?: unknown; url?: string; group_by: GroupBy };
       if (importMode === 'url') {
         if (!swaggerUrl.trim()) throw new Error('请输入在线文档地址');
-        body = { project: selectedId, url: swaggerUrl.trim() };
+        body = { project: selectedId, url: swaggerUrl.trim(), group_by: groupBy };
       } else {
-        body = { project: selectedId, spec: JSON.parse(swaggerText) };
+        body = { project: selectedId, spec: JSON.parse(swaggerText), group_by: groupBy };
       }
       const result = await apiRequest<{ created: number; updated: number }>(
         '/apis/import-swagger/',
@@ -255,6 +266,33 @@ export default function ApisPage() {
       );
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleReclassify = async () => {
+    if (!selectedId) return;
+    const confirmed = await confirm({
+      title: '重新归类接口模块',
+      description:
+        '将按 Swagger 标签（标签缺失时按路径首段）重新计算当前项目全部接口的模块名称，手工调整过的模块也会被覆盖。',
+      confirmText: '开始归类',
+    });
+    if (!confirmed) return;
+    setReclassifying(true);
+    try {
+      const result = await apiRequest<{ updated: number }>('/apis/reclassify/', {
+        method: 'POST',
+        body: { project: selectedId, group_by: groupBy },
+      });
+      toast.success(
+        result.updated > 0 ? `已重新归类 ${result.updated} 个接口` : '模块名称已是最新，无需调整'
+      );
+      api.refresh();
+      groupApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '重新归类失败');
+    } finally {
+      setReclassifying(false);
     }
   };
 
@@ -326,6 +364,16 @@ export default function ApisPage() {
               <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
                 <Upload className="mr-1.5 h-3.5 w-3.5" />
                 导入 Swagger
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleReclassify}
+                disabled={reclassifying}
+                title="按标签/路径重新计算接口模块名称"
+              >
+                <FolderTree className="mr-1.5 h-3.5 w-3.5" />
+                {reclassifying ? '归类中...' : '重新归类模块'}
               </Button>
               <Button size="sm" onClick={openCreate}>
                 <Plus className="mr-1.5 h-3.5 w-3.5" />
@@ -419,6 +467,7 @@ export default function ApisPage() {
                     <th className="w-20 px-4 py-2.5 text-left text-xs font-medium text-slate-500">方法</th>
                     <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">接口名称</th>
                     <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">路径</th>
+                    <th className="w-32 px-4 py-2.5 text-left text-xs font-medium text-slate-500">模块</th>
                     <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">标签</th>
                     <th className="w-24 px-4 py-2.5 text-left text-xs font-medium text-slate-500">状态</th>
                     <th className="w-32 px-4 py-2.5 text-left text-xs font-medium text-slate-500">更新时间</th>
@@ -444,6 +493,20 @@ export default function ApisPage() {
                       <td className="px-4 py-2.5 text-[13px] text-slate-700">{item.name}</td>
                       <td className="px-4 py-2.5">
                         <code className="font-mono text-[11px] text-slate-500">{item.path}</code>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <button
+                          type="button"
+                          title="按该模块筛选"
+                          onClick={() => {
+                            setGroup(item.group || '默认分组');
+                            setPage(1);
+                          }}
+                          className="inline-flex max-w-full items-center gap-1 truncate rounded border border-blue-100 bg-blue-50 px-1.5 py-0.5 text-[11px] text-blue-700 transition-colors hover:border-blue-300"
+                        >
+                          <FolderTree className="h-3 w-3 shrink-0" />
+                          <span className="truncate">{item.group || '默认分组'}</span>
+                        </button>
                       </td>
                       <td className="px-4 py-2.5">
                         <div className="flex flex-wrap gap-1">
@@ -568,7 +631,7 @@ export default function ApisPage() {
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="text-sm font-medium text-slate-700">所属分组</label>
+                <label className="text-sm font-medium text-slate-700">模块名称</label>
                 <Input
                   placeholder="如: 用户模块"
                   className="mt-1.5"
@@ -659,6 +722,36 @@ export default function ApisPage() {
                 />
               </div>
             )}
+            <div>
+              <label className="text-sm font-medium text-slate-700">模块归类方式</label>
+              <div className="mt-1.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {groupByOptions.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    onClick={() => setGroupBy(option.value)}
+                    className={cn(
+                      'rounded-md border px-2.5 py-2 text-left transition-colors',
+                      groupBy === option.value
+                        ? 'border-blue-300 bg-blue-50'
+                        : 'border-slate-200 hover:border-slate-300'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'block text-xs font-medium',
+                        groupBy === option.value ? 'text-blue-700' : 'text-slate-700'
+                      )}
+                    >
+                      {option.label}
+                    </span>
+                    <span className="block text-[11px] leading-4 text-slate-400">
+                      {option.hint}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" size="sm" onClick={() => setImportOpen(false)}>
                 取消
@@ -698,7 +791,7 @@ export default function ApisPage() {
                   <p className="text-slate-700">{detail.name}</p>
                 </div>
                 <div>
-                  <p className="text-xs text-slate-400">所属分组</p>
+                  <p className="text-xs text-slate-400">模块名称</p>
                   <p className="text-slate-700">{detail.group || '-'}</p>
                 </div>
               </div>

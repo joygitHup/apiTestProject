@@ -44,3 +44,7 @@ ENGINE_WORKSPACE_DIR = BASE_DIR / "var" / "test" / "workspaces"  # noqa: F405
 
 # 加速测试：使用轻量密码哈希
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+
+# 登录防护回到默认阈值：不受开发 .env 中放宽的配置影响，锁定场景可被断言
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCK_SECONDS = 300

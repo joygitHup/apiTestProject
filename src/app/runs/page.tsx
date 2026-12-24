@@ -19,6 +19,7 @@ import {
   Activity,
   ExternalLink,
   Terminal,
+  Mail,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -61,7 +62,7 @@ import {
   formatDuration,
   runStatusMap,
 } from '@/lib/format';
-import type { CaseResult, DashboardSummary, TestRun } from '@/lib/types';
+import type { CaseResult, DashboardSummary, NotificationLog, TestRun } from '@/lib/types';
 
 const triggerLabels: Record<string, string> = { manual: '手动', cron: '定时', ci: 'CI' };
 const triggerColors: Record<string, string> = {
@@ -427,6 +428,122 @@ function LiveLogDialog({ run, onClose }: { run: TestRun; onClose: () => void }) 
   );
 }
 
+const RECIPIENTS_KEY = 'apitest:notify:recipients';
+
+function NotifyDialog({ run, onClose }: { run: TestRun; onClose: () => void }) {
+  const [recipients, setRecipients] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.localStorage.getItem(RECIPIENTS_KEY) ?? '';
+  });
+  const [failedOnly, setFailedOnly] = useState(false);
+  const [attachJunit, setAttachJunit] = useState(false);
+  const [sending, setSending] = useState(false);
+  const logApi = useApi<NotificationLog[]>(`/runs/${run.id}/notifications/`);
+  const logs = logApi.data ?? [];
+  const status = runStatusMap[run.status];
+
+  const handleSend = async () => {
+    const list = recipients
+      .split(/[,;\n，；]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (list.length === 0) {
+      toast.error('请填写至少一个收件邮箱');
+      return;
+    }
+    setSending(true);
+    try {
+      const result = await apiRequest<{ message: string }>(`/runs/${run.id}/notify/`, {
+        method: 'POST',
+        body: {
+          recipients: list,
+          failed_only: failedOnly,
+          attach_junit: attachJunit,
+        },
+      });
+      window.localStorage.setItem(RECIPIENTS_KEY, list.join(', '));
+      toast.success(result.message || '邮件已发送');
+      logApi.refresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '发送失败');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <Dialog open onOpenChange={(value) => !value && onClose()}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            发送执行结果邮件
+            {status && <StatusBadge variant={status.variant}>{status.label}</StatusBadge>}
+          </DialogTitle>
+        </DialogHeader>
+        <div className="space-y-4 pt-1">
+          <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+            <p className="font-medium text-slate-800">
+              {run.code} · {run.name}
+            </p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              共 {run.total} 条 · 通过 {run.passed} · 失败 {run.failed} · 通过率 {run.pass_rate}% ·
+              耗时 {formatDuration(run.duration_ms)}
+            </p>
+          </div>
+          <div>
+            <label className="text-sm font-medium text-slate-700">收件邮箱</label>
+            <textarea
+              className="mt-1.5 h-20 w-full rounded-md border border-slate-200 p-3 font-mono text-xs outline-none focus:border-blue-400"
+              placeholder="多个邮箱用逗号、分号或换行分隔，如 qa@company.com, lead@company.com"
+              value={recipients}
+              onChange={(event) => setRecipients(event.target.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <label className="flex items-center gap-2 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={failedOnly}
+                onChange={(event) => setFailedOnly(event.target.checked)}
+              />
+              仅附带失败用例明细
+            </label>
+            <label className="flex items-center gap-2 text-xs text-slate-600">
+              <input
+                type="checkbox"
+                checked={attachJunit}
+                onChange={(event) => setAttachJunit(event.target.checked)}
+              />
+              附带 JUnit XML 附件
+            </label>
+          </div>
+          {logs.length > 0 && (
+            <div className="rounded-md border border-slate-100 bg-slate-50 p-2 text-[11px] text-slate-500">
+              <p className="mb-1 font-medium text-slate-600">最近发送记录</p>
+              {logs.slice(0, 3).map((log) => (
+                <p key={log.id} className="truncate">
+                  {formatDateTime(log.created_at)} · {log.trigger_label} ·
+                  {log.status === 'success' ? '成功' : '失败'} · {log.recipients}
+                </p>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="outline" size="sm" onClick={onClose}>
+            关闭
+          </Button>
+          <Button size="sm" onClick={handleSend} disabled={sending}>
+            {sending && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+            <Mail className="mr-1.5 h-3.5 w-3.5" />
+            发送
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export default function RunsPage() {
   const { selectedId } = useProjects();
   const [search, setSearch] = useState('');
@@ -438,6 +555,7 @@ export default function RunsPage() {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [compareRun, setCompareRun] = useState<TestRun | null>(null);
+  const [notifyRun, setNotifyRun] = useState<TestRun | null>(null);
   const confirm = useConfirm();
   const can = useCapability();
   const canExecute = can('run:execute');
@@ -985,6 +1103,18 @@ export default function RunsPage() {
                             run.status === 'error') && (
                             <button
                               type="button"
+                              onClick={() => setNotifyRun(run)}
+                              title="发送执行结果邮件"
+                              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600"
+                            >
+                              <Mail className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {(run.status === 'passed' ||
+                            run.status === 'failed' ||
+                            run.status === 'error') && (
+                            <button
+                              type="button"
                               onClick={() => setCompareRun(run)}
                               title="与基线执行对比"
                               className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-600"
@@ -1050,6 +1180,7 @@ export default function RunsPage() {
       )}
 
       {logRun && <LiveLogDialog run={logRun} onClose={() => setLogRun(null)} />}
+      {notifyRun && <NotifyDialog run={notifyRun} onClose={() => setNotifyRun(null)} />}
       {compareRun && (
         <CompareDialog run={compareRun} onClose={() => setCompareRun(null)} />
       )}

@@ -13,7 +13,7 @@ DEFAULT_SETTINGS = {
         "session_hours": 8,
     },
     "notification": {
-        "notify_on_success": True,
-        "notify_on_failure": True,
+        "notify_on_success": False,
+        "notify_on_failure": False,
     },
 }

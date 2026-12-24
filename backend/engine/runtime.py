@@ -192,9 +192,23 @@ def evaluate_assertion(
     context: dict | None = None,
     row: dict | None = None,
 ) -> tuple[bool, str]:
-    """返回 (是否通过, 失败描述)；断言字段支持数据行占位符。"""
-    if context:
-        assertion = render(assertion, context, row)
+    """返回 (是否通过, 失败描述)；断言字段支持数据行占位符。
+
+    `skip_if_empty=True` 的断言用于「正向/异常行共用同一组断言」的场景：
+    占位符在当前数据行没有值（或变量未定义）时跳过该校验。
+    """
+    merged_context = {**(context or {}), **(row or {})}
+    if assertion.get("skip_if_empty"):
+        try:
+            guard = render(
+                assertion.get("expected", assertion.get("expect")), merged_context, row
+            )
+        except AssertionError:  # 变量或数据行字段未定义，视为该行不需要校验
+            return True, ""
+        if guard is None or str(guard).strip() == "":
+            return True, ""
+    if merged_context:
+        assertion = render(assertion, merged_context, row)
     assertion_type = assertion.get("type")
     operator = assertion.get("op") or "eq"
     expected = assertion.get("expected", assertion.get("expect"))

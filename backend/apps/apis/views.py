@@ -21,6 +21,63 @@ from apps.projects.models import Project, ProjectMember
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 
+# 路径推断模块时跳过的通用前缀段（apis 常为真实资源，不列入）
+GROUP_PATH_NOISE = {
+    "api",
+    "rest",
+    "internal",
+    "public",
+    "external",
+    "default",
+    "docs",
+    "swagger",
+    "openapi",
+}
+# 标签无实际归类含义时忽略
+GROUP_TAG_NOISE = {"api", "apis", "rest", "default", "默认分组", "untagged", "others"}
+
+
+def _meaningful_group_name(value: str) -> bool:
+    text = str(value or "").strip()
+    if not text or text.lower() in GROUP_TAG_NOISE:
+        return False
+    return not re.fullmatch(r"v\d+", text.lower())
+
+
+def _group_from_path(path: str) -> str:
+    """从路径推断模块名，如 /api/v1/users/{id}/ → users。"""
+    for segment in str(path or "").split("/"):
+        segment = segment.strip()
+        if not segment or "{" in segment:
+            continue
+        if segment.lower() in GROUP_PATH_NOISE or re.fullmatch(r"v\d+", segment.lower()):
+            continue
+        return segment[:64]
+    return ""
+
+
+def _derive_group(path: str, tags, group_by: str = "auto") -> str:
+    """按归类策略推导模块名称。
+
+    - auto：Swagger 标签优先，标签缺失或无意义时按路径首段兜底
+    - tag：仅用标签
+    - path：仅用路径
+    - none：全部归入默认分组
+    """
+    mode = str(group_by or "auto").lower()
+    if mode == "none":
+        return "默认分组"
+    tag = ""
+    for item in tags or []:
+        if _meaningful_group_name(item):
+            tag = str(item).strip()[:64]
+            break
+    if mode == "tag":
+        return tag or "默认分组"
+    if mode == "path":
+        return _group_from_path(path) or "默认分组"
+    return tag or _group_from_path(path) or "默认分组"
+
 
 class ApiDefinitionViewSet(BaseModelViewSet):
     queryset = ApiDefinition.objects.select_related("project")
@@ -84,6 +141,7 @@ class ApiDefinitionViewSet(BaseModelViewSet):
             return Response({"message": "无权操作该项目"}, status=status.HTTP_403_FORBIDDEN)
 
         prepared = []
+        group_by = str(payload.get("group_by") or "auto").lower()
         for path, operations in spec["paths"].items():
             if not isinstance(operations, dict):
                 continue
@@ -102,7 +160,7 @@ class ApiDefinitionViewSet(BaseModelViewSet):
                         "method": method.upper(),
                         "path": path,
                         "name": name[:128],
-                        "group": (tags[0] if tags else "默认分组")[:64],
+                        "group": _derive_group(path, tags, group_by),
                         "tags": tags,
                         "description": (operation.get("description") or "")[:255],
                         "body_template": _extract_body_example(operation),
@@ -138,6 +196,7 @@ class ApiDefinitionViewSet(BaseModelViewSet):
                 {
                     "dry_run": True,
                     "project": project.id,
+                    "group_by": group_by,
                     "total": len(prepared),
                     "created": created_count,
                     "updated": updated_count,
@@ -187,6 +246,62 @@ class ApiDefinitionViewSet(BaseModelViewSet):
                 "updated": updated_count,
                 "errors": errors,
                 "project": project.id,
+            }
+        )
+
+    @action(detail=False, methods=["post"], url_path="reclassify")
+    def reclassify(self, request):
+        """按归类策略重新计算已有接口的模块名称，用于修正历史导入数据。"""
+        payload = request.data or {}
+        project_id = payload.get("project") or request.query_params.get("project")
+        if not project_id:
+            return Response({"message": "缺少项目ID"}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            project = Project.objects.get(id=project_id)
+        except Project.DoesNotExist:
+            return Response({"message": "项目不存在"}, status=status.HTTP_404_NOT_FOUND)
+        if not request.user.is_platform_admin and not ProjectMember.objects.filter(
+            project=project, user=request.user
+        ).exists():
+            return Response({"message": "无权操作该项目"}, status=status.HTTP_403_FORBIDDEN)
+
+        group_by = str(payload.get("group_by") or "auto").lower()
+        updated = 0
+        samples = []
+        queryset = ApiDefinition.objects.filter(project=project).only(
+            "id", "name", "path", "group", "tags"
+        )
+        for api in queryset.iterator():
+            target = _derive_group(api.path, api.tags, group_by)
+            if target == api.group:
+                continue
+            if len(samples) < 20:
+                samples.append(
+                    {
+                        "id": api.id,
+                        "name": api.name,
+                        "path": api.path,
+                        "before": api.group,
+                        "after": target,
+                    }
+                )
+            api.group = target
+            api.save(update_fields=["group", "updated_at"])
+            updated += 1
+
+        self.log_action(
+            action="重新归类接口模块",
+            action_code="update",
+            target_type="api_definition",
+            target_name=project.name,
+            detail={"updated": updated, "group_by": group_by},
+        )
+        return Response(
+            {
+                "project": project.id,
+                "group_by": group_by,
+                "updated": updated,
+                "samples": samples,
             }
         )
 
