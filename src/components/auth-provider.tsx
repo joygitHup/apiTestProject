@@ -22,6 +22,7 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   login: (username: string, password: string) => Promise<void>;
+  loginWithSso: (ticket: string) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<User>;
 }
@@ -68,6 +69,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [router]
   );
 
+  const loginWithSso = useCallback(async (ticket: string) => {
+    const data = await apiRequest<LoginResponse>('/auth/sso/exchange/', {
+      method: 'POST',
+      body: { ticket },
+    });
+    tokenStore.set(data.access, data.refresh);
+    setUser(data.user);
+  }, []);
+
   const logout = useCallback(async () => {
     await logoutSession();
     setUser(null);
@@ -81,7 +91,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, logout, refresh }}>
+    <AuthContext.Provider
+      value={{ user, loading, login, loginWithSso, logout, refresh }}
+    >
       {children}
     </AuthContext.Provider>
   );

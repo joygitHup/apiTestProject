@@ -938,7 +938,7 @@ export default function SettingsPage() {
     APITEST_SUITE_ID  = '5'
   }
   stages {
-    stage('接口自动化测试') {
+    stage('接口与 UI 自动化测试') {
       steps {
         sh '''
           curl -fsS -X POST "$APITEST_BASE_URL/api/v1/runs/ci-trigger/" \\

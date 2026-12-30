@@ -78,7 +78,11 @@ class TestSuiteViewSet(BaseModelViewSet):
     @action(detail=True, methods=["post"], url_path="run")
     def run(self, request, pk=None):
         """按套件批量执行，Worker 级并行 + pytest-xdist 用例级并行。"""
-        from apps.executions.services import create_suite_run, enqueue_run
+        from apps.executions.services import (
+            create_suite_run,
+            enqueue_run,
+            normalize_ui_browsers,
+        )
 
         suite = self.get_object()
         if not suite.suite_cases.exists():
@@ -95,6 +99,14 @@ class TestSuiteViewSet(BaseModelViewSet):
             for key in ("is_parallel", "max_parallel", "stop_on_failure", "rerun_failures")
             if key in request.data
         }
+        try:
+            browsers = normalize_ui_browsers(request.data.get("ui_browsers"))
+        except ValueError as exc:
+            return Response(
+                {"message": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+            )
+        if browsers:
+            overrides["ui_browsers"] = browsers
         run = create_suite_run(
             suite=suite,
             environment_id=environment_id,

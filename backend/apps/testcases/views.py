@@ -20,6 +20,7 @@ class TestCaseViewSet(BaseModelViewSet):
         "module",
         "priority",
         "status",
+        "kind",
         "mode",
         "data_driven",
         "review_status",
@@ -35,11 +36,25 @@ class TestCaseViewSet(BaseModelViewSet):
         return queryset
 
     def get_required_capability(self) -> str:
-        if self.action in {"run", "bulk_run"}:
+        if self.action in {"run", "bulk_run", "dry_run"}:
             return "run:execute"
-        if self.action in {"duplicate", "bulk_delete", "bulk_review"}:
+        if self.action in {"duplicate", "bulk_delete", "bulk_review", "import_ui_code"}:
             return "case:write"
         return super().get_required_capability()
+
+    def _run_overrides(self, payload: dict) -> dict:
+        """解析执行弹窗里的并行/重跑/浏览器裁剪选项。"""
+        from apps.executions.services import normalize_ui_browsers
+
+        overrides = {
+            key: payload[key]
+            for key in ("is_parallel", "max_parallel", "stop_on_failure", "rerun_failures")
+            if key in payload
+        }
+        browsers = normalize_ui_browsers(payload.get("ui_browsers"))
+        if browsers:
+            overrides["ui_browsers"] = browsers
+        return overrides
 
     def perform_create(self, serializer):
         self.assert_project_writable(serializer.validated_data.get(self.project_field))
@@ -87,7 +102,12 @@ class TestCaseViewSet(BaseModelViewSet):
     def bulk_run(self, request):
         """选中多个用例批量执行（同一项目、指定环境）。"""
         from apps.environments.models import Environment
-        from apps.executions.services import create_run, enqueue_run
+        from apps.executions.services import (
+            build_run_options,
+            create_run,
+            enqueue_run,
+            normalize_ui_browsers,
+        )
 
         payload = request.data or {}
         ids = payload.get("ids") or []
@@ -119,6 +139,12 @@ class TestCaseViewSet(BaseModelViewSet):
                 {"message": "执行环境不存在或不属于当前项目"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            overrides = self._run_overrides(payload)
+        except ValueError as exc:
+            return Response(
+                {"message": str(exc)}, status=status.HTTP_400_BAD_REQUEST
+            )
         run = create_run(
             project=project,
             environment=environment,
@@ -126,6 +152,7 @@ class TestCaseViewSet(BaseModelViewSet):
             user=request.user,
             trigger="manual",
             name=payload.get("name") or f"批量执行 {len(cases)} 个用例",
+            options=build_run_options(overrides),
         )
         enqueue_run(run)
         self.log_action(
@@ -139,6 +166,102 @@ class TestCaseViewSet(BaseModelViewSet):
             {"run_id": run.id, "run_no": run.code, "total": run.total},
             status=status.HTTP_201_CREATED,
         )
+
+    @action(detail=False, methods=["post"], url_path="import-ui-code")
+    def import_ui_code(self, request):
+        """粘贴 Playwright 代码片段，解析为 UI 步骤 AST（不落库）。"""
+        from apps.uiauto.playwright_import import parse_playwright_code
+
+        code = str((request.data or {}).get("code") or "")
+        if not code.strip():
+            return Response(
+                {"message": "请粘贴 Playwright 代码片段"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        result = parse_playwright_code(code)
+        if not result["steps"]:
+            return Response(
+                {
+                    "message": "未能识别出可执行的步骤，请检查代码格式",
+                    "warnings": result["warnings"],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        self.log_action(
+            "导入 Playwright 代码",
+            "case_import_ui_code",
+            detail={"total": result["total"], "warnings": len(result["warnings"])},
+        )
+        return Response(result)
+
+    @action(detail=True, methods=["post"], url_path="dry-run")
+    def dry_run(self, request, pk=None):
+        """步骤试运行：同步跑选中步骤，逐步返回结果与失败截图。"""
+        from apps.environments.models import Environment
+        from apps.environments.services import build_environment_context
+        from apps.uiauto.schema import validate_ui_step_list
+        from engine.runner import build_case_payload, resolve_ui_steps, ui_environment_defaults
+        from engine.ui_runtime import BROWSERS, dry_run_ui_steps
+
+        case = self.get_object()
+        if case.kind != TestCase.Kind.UI:
+            return Response(
+                {"message": "仅 UI 用例支持步骤试运行"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payload = request.data or {}
+        browser = str(payload.get("browser") or "chromium").lower()
+        if browser not in BROWSERS:
+            return Response(
+                {"message": f"浏览器仅支持 {list(BROWSERS)}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        raw_steps = payload.get("steps")
+        if raw_steps in (None, ""):
+            raw_steps = case.steps
+        try:
+            steps = validate_ui_step_list(raw_steps)
+        except ValueError as exc:
+            return Response({"message": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        # 步骤里的元素引用在此展开为候选定位器，本地试运行时同样支持多候选回退
+        steps = resolve_ui_steps(steps)
+
+        environment_context: dict = {}
+        environment_id = payload.get("environment")
+        if environment_id:
+            environment = Environment.objects.filter(
+                id=environment_id, project=case.project
+            ).first()
+            if environment is None:
+                return Response(
+                    {"message": "执行环境不存在或不属于当前项目"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            environment_context = build_environment_context(environment)
+        ui_defaults = ui_environment_defaults(case.project_id)
+        environment_context = {**environment_context, "ui": ui_defaults}
+
+        case_payload = build_case_payload(case)
+        try:
+            result = dry_run_ui_steps(
+                case_payload, environment_context, steps=steps, browser=browser
+            )
+        except AssertionError as exc:
+            return Response({"message": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as exc:  # noqa: BLE001 - 浏览器异常统一转为可读错误
+            return Response(
+                {"message": f"试运行失败: {exc}"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        self.log_action(
+            "UI 用例步骤试运行",
+            "case_dry_run",
+            instance=case,
+            detail={
+                "browser": browser,
+                "steps": len(result.get("results") or []),
+                "passed": result.get("passed"),
+            },
+        )
+        return Response(result)
 
     @action(detail=False, methods=["post"], url_path="bulk-review")
     def bulk_review(self, request):
@@ -190,7 +313,9 @@ class TestCaseViewSet(BaseModelViewSet):
             status=source.status,
             tags=source.tags,
             description=source.description,
+            kind=source.kind,
             mode=source.mode,
+            ui_config=source.ui_config,
             steps=source.steps,
             setup_steps=source.setup_steps,
             teardown_steps=source.teardown_steps,

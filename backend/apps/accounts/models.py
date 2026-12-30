@@ -40,11 +40,22 @@ class User(AbstractUser):
         related_name="users",
     )
     last_active_at = models.DateTimeField("最近活跃", null=True, blank=True)
+    # 统一身份认证绑定信息：external_id 存 IdP 的 sub（工号/登录名）
+    external_provider = models.CharField("外部身份来源", max_length=32, blank=True)
+    external_id = models.CharField("外部身份标识", max_length=128, blank=True)
+    sso_bound_at = models.DateTimeField("绑定时间", null=True, blank=True)
 
     class Meta:
         db_table = "platform_user"
         verbose_name = "用户"
         verbose_name_plural = verbose_name
+        constraints = [
+            models.UniqueConstraint(
+                fields=["external_provider", "external_id"],
+                condition=models.Q(external_id__gt=""),
+                name="uniq_user_external_identity",
+            )
+        ]
 
     @property
     def display_name(self) -> str:

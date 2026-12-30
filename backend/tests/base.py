@@ -31,6 +31,7 @@ READ_ONLY_PERMISSIONS = [
     "environment:read",
     "api:read",
     "case:read",
+    "uielement:read",
     "dataset:read",
     "suite:read",
     "run:read",

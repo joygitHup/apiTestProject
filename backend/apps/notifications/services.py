@@ -27,13 +27,16 @@ MAX_FAILED_DETAILS = 20
 
 
 def _summary(run) -> str:
+    # 偶发通过（首轮失败、自动重跑成功）单独列出，避免通知里看不出抖动
+    flaky_count = run.case_results.filter(flaky=True).count()
+    flaky_line = f"，其中偶发通过 {flaky_count}" if flaky_count else ""
     return (
         f"**{run.name}**\n\n"
         f"- 执行编号: {run.code}\n"
         f"- 环境: {run.environment.name if run.environment else '-'}\n"
         f"- 状态: {run.get_status_display()}\n"
         f"- 用例: 共 {run.total}，通过 {run.passed}，失败 {run.failed}，异常 {run.error_count}\n"
-        f"- 通过率: {run.pass_rate}%\n"
+        f"- 通过率: {run.pass_rate}%{flaky_line}\n"
         f"- 耗时: {run.duration_ms} ms\n"
     )
 
@@ -250,7 +253,7 @@ def dispatch_run_notifications(run) -> list[str]:
     channels = NotificationChannel.objects.filter(enabled=True).filter(
         Q(project__isnull=True) | Q(project_id=run.project_id)
     )
-    subject = f"[APITest] {run.name} {event}"
+    subject = f"[TestHub] {run.name} {event}"
     sent: list[str] = []
     for channel in channels:
         if channel.events and event not in channel.events:
@@ -310,7 +313,7 @@ def send_run_notification(
     if channel is None:
         template_channel.mention_owner = False
     content = render_content(template_channel, run, failed_only=failed_only)
-    title = (subject or "").strip() or f"[APITest] {run.name} 执行结果 ({run.code})"
+    title = (subject or "").strip() or f"[TestHub] {run.name} 执行结果 ({run.code})"
 
     attachment = None
     filename = ""

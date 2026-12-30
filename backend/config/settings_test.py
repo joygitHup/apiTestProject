@@ -45,6 +45,13 @@ ENGINE_WORKSPACE_DIR = BASE_DIR / "var" / "test" / "workspaces"  # noqa: F405
 # 加速测试：使用轻量密码哈希
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
+# 加速测试：UI 执行用例只跑 chromium，且关闭 flaky 重跑（测试应确定性失败）
+UI_BROWSERS = ["chromium"]
+UI_FLAKY_RETRY = 0
+
 # 登录防护回到默认阈值：不受开发 .env 中放宽的配置影响，锁定场景可被断言
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCK_SECONDS = 300
+
+# 统一身份认证默认关闭，相关用例按需 override_settings 指向本地 Stub IdP
+SSO_ENABLED = False

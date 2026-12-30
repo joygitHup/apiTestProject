@@ -296,7 +296,7 @@ class CaseEngineTests(BaseAPITestCase):
 
 
 class ExecutionEnhancementTests(BaseAPITestCase):
-    """P2：批量执行、整条重跑、JUnit、基线对比、趋势与 SSE。"""
+    """P2：批量执行、整条重跑、JUnit、基线对比与趋势。"""
 
     def _run_with_results(self, name: str, statuses: list[str]) -> TestRun:
         run = create_run(
@@ -421,14 +421,11 @@ class ExecutionEnhancementTests(BaseAPITestCase):
         )
         self.assertEqual(response.status_code, 400, response.content)
 
-    def test_events_stream_snapshot(self):
-        run = self._run_with_results("实时日志", ["passed"])
+    def test_events_stream_removed(self):
+        """实时日志（SSE）已下线，事件流接口不再暴露。"""
+        run = self._run_with_results("实时日志下线", ["passed"])
         response = self.client.get(f"/api/v1/runs/{run.id}/events/", {"once": 1})
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("text/event-stream", response["Content-Type"])
-        body = b"".join(response.streaming_content).decode("utf-8")
-        self.assertIn("data:", body)
-        self.assertIn(str(run.id), body)
+        self.assertEqual(response.status_code, 404)
 
     def test_patch_run_remark_and_assignee(self):
         run = self._run_with_results("协作信息", ["failed"])

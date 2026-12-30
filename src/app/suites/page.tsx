@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Plus, Search, Play, Clock, Loader2, Pencil, Copy, Trash2, Power } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -19,10 +19,30 @@ import {
 } from '@/components/ui/dialog';
 import { useProjects } from '@/components/project-provider';
 import { useApi } from '@/hooks/use-api';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import { useCapability } from '@/lib/capability';
 import { apiRequest, type Paginated } from '@/lib/api';
 import { formatDateTime, formatRelative, runStatusMap } from '@/lib/format';
-import type { Environment, TestCase, TestSuite } from '@/lib/types';
+import type { BrowserName, Environment, TestCase, TestSuite, UiElement } from '@/lib/types';
+
+const BROWSER_OPTIONS: Array<{ value: BrowserName; label: string }> = [
+  { value: 'chromium', label: 'Chromium' },
+  { value: 'firefox', label: 'Firefox' },
+  { value: 'webkit', label: 'WebKit' },
+];
+
+const ALL_BROWSERS: BrowserName[] = ['chromium', 'firefox', 'webkit'];
+
+/** 浏览器矩阵快捷预设：冒烟覆盖三内核，回归只跑 chromium 省资源 */
+const BROWSER_PRESETS: Array<{
+  key: string;
+  label: string;
+  hint: string;
+  value: BrowserName[];
+}> = [
+  { key: 'smoke', label: '冒烟', hint: '三浏览器全跑，覆盖内核差异', value: ALL_BROWSERS },
+  { key: 'regression', label: '回归', hint: '仅 chromium，执行最快', value: ['chromium'] },
+];
 
 const emptyForm = {
   name: '',
@@ -40,7 +60,9 @@ export default function SuitesPage() {
   const { selectedId, selected } = useProjects();
   const can = useCapability();
   const canWrite = can('suite:write');
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  // 查询用防抖值，避免每次按键都重建请求
+  const search = useDebouncedValue(searchInput.trim());
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [open, setOpen] = useState(false);
@@ -48,8 +70,12 @@ export default function SuitesPage() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState(emptyForm);
   const [caseIds, setCaseIds] = useState<number[]>([]);
+  const [caseKindFilter, setCaseKindFilter] = useState<'all' | 'api' | 'ui'>('all');
   const [runSuite, setRunSuite] = useState<TestSuite | null>(null);
   const [runEnvId, setRunEnvId] = useState('');
+  const [runBrowsers, setRunBrowsers] = useState<BrowserName[]>(ALL_BROWSERS);
+  // 会话过期时临时关闭登录态复用
+  const [skipStorageState, setSkipStorageState] = useState(false);
   const [running, setRunning] = useState(false);
   const confirm = useConfirm();
 
@@ -63,6 +89,11 @@ export default function SuitesPage() {
     return `/suites/?${params.toString()}`;
   }, [selectedId, page, pageSize, search]);
 
+  useEffect(() => {
+    // 搜索条件变化后回到第一页
+    setPage(1);
+  }, [search]);
+
   const suiteApi = useApi<Paginated<TestSuite>>(selectedId ? query : null);
   const envApi = useApi<Paginated<Environment>>(
     selectedId ? `/environments/?project=${selectedId}&page_size=100` : null
@@ -70,9 +101,26 @@ export default function SuitesPage() {
   const caseApi = useApi<Paginated<TestCase>>(
     selectedId ? `/testcases/?project=${selectedId}&page_size=200` : null
   );
+  // 执行前预检：该项目有多少元素已被巡检判定为失效
+  const brokenApi = useApi<Paginated<UiElement>>(
+    runSuite && selectedId
+      ? `/ui-elements/?project=${selectedId}&health_status=broken&page_size=1`
+      : null
+  );
+  const brokenElementCount = brokenApi.data?.count ?? 0;
+  const suiteHasUi = Boolean((runSuite?.case_kinds ?? []).includes('ui'));
   const suites = suiteApi.data?.results ?? [];
   const environments = envApi.data?.results ?? [];
   const cases = caseApi.data?.results ?? [];
+  // 选择用例时按类型过滤：接口用例与 UI 用例分开查看
+  const visibleCases =
+    caseKindFilter === 'all' ? cases : cases.filter((item) => item.kind === caseKindFilter);
+  const caseKindCounts = {
+    api: cases.filter((item) => item.kind !== 'ui').length,
+    ui: cases.filter((item) => item.kind === 'ui').length,
+  };
+  const allVisibleSelected =
+    visibleCases.length > 0 && visibleCases.every((item) => caseIds.includes(item.id));
 
   const toggleCase = (caseId: number) => {
     setCaseIds((prev) =>
@@ -87,6 +135,7 @@ export default function SuitesPage() {
       environment: environments[0] ? String(environments[0].id) : '',
     });
     setCaseIds([]);
+    setCaseKindFilter('all');
     setOpen(true);
   };
 
@@ -104,6 +153,7 @@ export default function SuitesPage() {
       rerun_failures: suite.rerun_failures,
     });
     setCaseIds(suite.case_items?.map((item) => item.case) ?? []);
+    setCaseKindFilter('all');
     setOpen(true);
   };
 
@@ -188,7 +238,15 @@ export default function SuitesPage() {
     try {
       const result = await apiRequest<{ run_no: string }>(
         `/suites/${runSuite.id}/run/`,
-        { method: 'POST', body: { environment: Number(runEnvId) } }
+        {
+          method: 'POST',
+          body: {
+            environment: Number(runEnvId),
+            ...(runBrowsers.length ? { ui_browsers: runBrowsers } : {}),
+            // 会话过期时可临时关闭登录态复用，避免整批 UI 用例集中在登录页失败
+            ...(skipStorageState ? { ui_storage_state: '' } : {}),
+          },
+        }
       );
       toast.success(`已触发执行 ${result.run_no}`);
       setRunSuite(null);
@@ -232,11 +290,8 @@ export default function SuitesPage() {
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <Input
             placeholder="搜索套件..."
-            value={search}
-            onChange={(event) => {
-              setSearch(event.target.value);
-              setPage(1);
-            }}
+            value={searchInput}
+            onChange={(event) => setSearchInput(event.target.value)}
             className="pl-9"
           />
         </div>
@@ -277,6 +332,18 @@ export default function SuitesPage() {
 
                 <div className="mt-4 flex flex-wrap items-center gap-3 text-xs text-slate-500">
                   <span>{suite.case_count} 个用例</span>
+                  {(suite.case_kinds ?? []).map((kind) => (
+                    <span
+                      key={kind}
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        kind === 'ui'
+                          ? 'bg-emerald-50 text-emerald-600'
+                          : 'bg-blue-50 text-blue-600'
+                      }`}
+                    >
+                      {kind === 'ui' ? 'UI' : '接口'}
+                    </span>
+                  ))}
                   <span className="rounded bg-slate-100 px-1.5 py-0.5">
                     {suite.environment_name || '未指定环境'}
                   </span>
@@ -472,25 +539,53 @@ export default function SuitesPage() {
                 <label className="text-sm font-medium text-slate-700">
                   包含用例（已选 {caseIds.length}）
                 </label>
-                {cases.length > 0 && (
+                {visibleCases.length > 0 && (
                   <button
                     type="button"
                     className="text-xs text-blue-600"
                     onClick={() =>
-                      setCaseIds(
-                        caseIds.length === cases.length ? [] : cases.map((item) => item.id)
+                      setCaseIds((prev) =>
+                        allVisibleSelected
+                          ? prev.filter(
+                              (id) => !visibleCases.some((item) => item.id === id)
+                            )
+                          : Array.from(
+                              new Set([...prev, ...visibleCases.map((item) => item.id)])
+                            )
                       )
                     }
                   >
-                    {caseIds.length === cases.length ? '取消全选' : '全选'}
+                    {allVisibleSelected ? '取消全选' : '全选当前类型'}
                   </button>
                 )}
               </div>
+              <div className="mb-2 flex w-fit items-center gap-1 rounded-md border border-slate-200 bg-slate-50 p-0.5">
+                {[
+                  { value: 'all' as const, label: `全部 ${cases.length}` },
+                  { value: 'api' as const, label: `接口 ${caseKindCounts.api}` },
+                  { value: 'ui' as const, label: `UI ${caseKindCounts.ui}` },
+                ].map((tab) => (
+                  <button
+                    key={tab.value}
+                    type="button"
+                    onClick={() => setCaseKindFilter(tab.value)}
+                    className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+                      caseKindFilter === tab.value
+                        ? 'bg-white font-medium text-blue-600 shadow-sm'
+                        : 'text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
               <div className="max-h-40 overflow-y-auto rounded-md border border-slate-200 p-2">
-                {cases.length === 0 ? (
-                  <p className="p-2 text-xs text-slate-400">暂无可用用例</p>
+                {visibleCases.length === 0 ? (
+                  <p className="p-2 text-xs text-slate-400">
+                    {cases.length === 0 ? '暂无可用用例' : '当前类型下暂无用例'}
+                  </p>
                 ) : (
-                  cases.map((item) => (
+                  visibleCases.map((item) => (
                     <label
                       key={item.id}
                       className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-slate-50"
@@ -500,6 +595,15 @@ export default function SuitesPage() {
                         checked={caseIds.includes(item.id)}
                         onChange={() => toggleCase(item.id)}
                       />
+                      <span
+                        className={`rounded px-1 py-0.5 text-[10px] font-medium ${
+                          item.kind === 'ui'
+                            ? 'bg-emerald-50 text-emerald-600'
+                            : 'bg-blue-50 text-blue-600'
+                        }`}
+                      >
+                        {item.kind === 'ui' ? 'UI' : '接口'}
+                      </span>
                       <span className="text-slate-700">{item.name}</span>
                       <span className="ml-auto text-slate-400">{item.module}</span>
                     </label>
@@ -543,6 +647,80 @@ export default function SuitesPage() {
                   </option>
                 ))}
               </select>
+            </div>
+            <div>
+              <label className="text-sm font-medium text-slate-700">浏览器矩阵（仅 UI 用例生效）</label>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                临时裁剪本次执行的浏览器，减少浏览器资源占用；用例配置的矩阵会与这里取交集
+              </p>
+              <div className="mt-2 flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">快捷预设</span>
+                {BROWSER_PRESETS.map((preset) => {
+                  const active =
+                    runBrowsers.length === preset.value.length &&
+                    preset.value.every((name) => runBrowsers.includes(name));
+                  return (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() => setRunBrowsers([...preset.value])}
+                      title={preset.hint}
+                      className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                        active
+                          ? 'border-blue-200 bg-blue-50 text-blue-600'
+                          : 'border-slate-200 text-slate-500 hover:border-slate-300'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+                <span className="text-[11px] text-slate-400">
+                  冒烟跑三浏览器，回归只跑 chromium
+                </span>
+              </div>
+              <div className="mt-2 flex gap-5">
+                {BROWSER_OPTIONS.map((option) => (
+                  <label
+                    key={option.value}
+                    className="flex items-center gap-1.5 text-xs text-slate-600"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={runBrowsers.includes(option.value)}
+                      onChange={(event) =>
+                        setRunBrowsers((prev) =>
+                          event.target.checked
+                            ? [...prev, option.value]
+                            : prev.filter((item) => item !== option.value)
+                        )
+                      }
+                    />
+                    {option.label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="rounded-md border border-slate-200 bg-slate-50/60 px-3 py-2">
+              <label className="flex items-center gap-2 text-xs text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={skipStorageState}
+                  onChange={(event) => setSkipStorageState(event.target.checked)}
+                />
+                本次不复用登录态（会话过期时勾选，避免整批 UI 用例卡在登录页）
+              </label>
+              {brokenElementCount > 0 && (
+                <p className="mt-1.5 text-[11px] text-amber-600">
+                  该项目有 {brokenElementCount} 个元素已被巡检标记为失效，UI 用例可能因定位失败中断，
+                  建议先在元素库按「仅看已失效」处理
+                </p>
+              )}
+              {suiteHasUi && (
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  含 UI 用例时浏览器段并发上限为 2；纯 UI 套件会进 ui 专用队列
+                </p>
+              )}
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" size="sm" onClick={() => setRunSuite(null)}>

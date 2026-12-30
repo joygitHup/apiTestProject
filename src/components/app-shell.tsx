@@ -13,19 +13,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { user, loading } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // 登录页与统一身份认证回跳页无需登录态，直接渲染
+  const isPublicRoute = pathname === '/login' || pathname.startsWith('/sso/');
 
   useEffect(() => {
-    if (!loading && !user && pathname !== '/login') {
+    if (!loading && !user && !isPublicRoute) {
       router.replace('/login');
     }
-  }, [loading, user, pathname, router]);
+  }, [loading, user, isPublicRoute, router]);
 
   // 路由切换后自动收起移动端抽屉
   useEffect(() => {
     setSidebarOpen(false);
   }, [pathname]);
 
-  if (pathname === '/login') {
+  if (isPublicRoute) {
     return (
       <>
         {children}
@@ -78,7 +80,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           >
             <Menu className="h-5 w-5" />
           </button>
-          <span className="text-sm font-semibold text-slate-800">APITest</span>
+          <span className="text-sm font-semibold text-slate-800">TestHub</span>
         </header>
         <div className="flex-1 overflow-y-auto p-4 md:p-6">{children}</div>
       </main>

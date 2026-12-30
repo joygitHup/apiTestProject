@@ -45,6 +45,7 @@ INSTALLED_APPS = [
     "apps.apis",
     "apps.datasets",
     "apps.testcases",
+    "apps.uiauto",
     "apps.suites",
     "apps.executions",
     "apps.reports",
@@ -179,6 +180,41 @@ SIMPLE_JWT = {
 LOGIN_MAX_FAILURES = int(os.getenv("LOGIN_MAX_FAILURES", "5"))
 LOGIN_LOCK_SECONDS = int(os.getenv("LOGIN_LOCK_SECONDS", "300"))
 
+# ---------------------------------------------------------------------------
+# 统一身份认证：OIDC 授权码 + PKCE（client_secret 仅保存在后端）
+# ---------------------------------------------------------------------------
+SSO_ENABLED = env_bool("SSO_ENABLED", False)
+SSO_PROVIDER_NAME = os.getenv("SSO_PROVIDER_NAME", "统一身份认证")
+SSO_ISSUER = os.getenv("SSO_ISSUER", "")
+SSO_DISCOVERY_URL = os.getenv("SSO_DISCOVERY_URL", "")
+# 发现文档不可用时回退到显式端点配置
+SSO_AUTHORIZATION_ENDPOINT = os.getenv("SSO_AUTHORIZATION_ENDPOINT", "")
+SSO_TOKEN_ENDPOINT = os.getenv("SSO_TOKEN_ENDPOINT", "")
+SSO_USERINFO_ENDPOINT = os.getenv("SSO_USERINFO_ENDPOINT", "")
+SSO_JWKS_URI = os.getenv("SSO_JWKS_URI", "")
+SSO_CLIENT_ID = os.getenv("SSO_CLIENT_ID", "")
+SSO_CLIENT_SECRET = os.getenv("SSO_CLIENT_SECRET", "")
+SSO_SCOPE = os.getenv("SSO_SCOPE", "openid profile email")
+# client_secret_basic 或 client_secret_post
+SSO_TOKEN_AUTH_METHOD = os.getenv("SSO_TOKEN_AUTH_METHOD", "client_secret_basic")
+# 必须与 IdP 侧登记的 redirect_uri 完全一致
+SSO_REDIRECT_URI = os.getenv("SSO_REDIRECT_URI", "")
+# 登录完成后回跳的前端地址；允许来自 SSO_ALLOWED_ORIGINS 的其他来源
+SSO_FRONTEND_BASE_URL = os.getenv("SSO_FRONTEND_BASE_URL", "http://127.0.0.1:3000")
+SSO_ALLOWED_ORIGINS = env_list(
+    "SSO_ALLOWED_ORIGINS",
+    "http://127.0.0.1:3000,http://localhost:3000",
+)
+SSO_DEFAULT_ROLE = os.getenv("SSO_DEFAULT_ROLE", "viewer")
+SSO_AUTO_CREATE_USER = env_bool("SSO_AUTO_CREATE_USER", True)
+# 开启后登录页只保留统一身份认证入口
+SSO_FORCE_SSO = env_bool("SSO_FORCE_SSO", False)
+SSO_LOGOUT_URL = os.getenv("SSO_LOGOUT_URL", "")
+SSO_HTTP_TIMEOUT = int(os.getenv("SSO_HTTP_TIMEOUT", "10"))
+# 授权会话（state/PKCE verifier）与一次性登录票据的有效期
+SSO_STATE_TTL = int(os.getenv("SSO_STATE_TTL", "600"))
+SSO_TICKET_TTL = int(os.getenv("SSO_TICKET_TTL", "120"))
+
 # 接口文档开关（生产可关闭 /api/docs 与 /api/schema）
 ENABLE_API_DOCS = env_bool("ENABLE_API_DOCS", True)
 
@@ -189,7 +225,7 @@ DASHBOARD_CACHE_TTL = int(os.getenv("DASHBOARD_CACHE_TTL", "60"))
 AUDIT_LOG_RETENTION_DAYS = int(os.getenv("AUDIT_LOG_RETENTION_DAYS", "180"))
 
 SPECTACULAR_SETTINGS = {
-    "TITLE": "APITest 接口自动化测试平台 API",
+    "TITLE": "TestHub 接口与 UI 自动化测试平台 API",
     "DESCRIPTION": "项目/环境/接口/用例/数据集/套件/执行/报告/通知 管理接口",
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
@@ -233,6 +269,18 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.common.tasks.cleanup_audit_logs",
         "schedule": 86400.0,
     },
+    "cleanup-ui-artifacts": {
+        "task": "apps.executions.tasks.cleanup_ui_artifacts",
+        "schedule": 86400.0,
+    },
+    "cleanup-ui-sessions": {
+        "task": "apps.executions.tasks.cleanup_ui_sessions",
+        "schedule": 86400.0,
+    },
+    "check-ui-element-health": {
+        "task": "apps.uiauto.tasks.check_element_health",
+        "schedule": 21600.0,
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -257,6 +305,32 @@ ENGINE_PYTHON = os.getenv("ENGINE_PYTHON", sys.executable)
 ENGINE_MAX_WORKERS = int(os.getenv("ENGINE_MAX_WORKERS", "4"))
 ENGINE_TIMEOUT = int(os.getenv("ENGINE_TIMEOUT", "1800"))
 ENGINE_WORKSPACE_DIR = Path(os.getenv("ENGINE_WORKSPACE_DIR", BASE_DIR / "var" / "workspaces"))
+
+# ---------------------------------------------------------------------------
+# UI 自动化（Playwright）：默认三浏览器矩阵
+# ---------------------------------------------------------------------------
+UI_BROWSERS = env_list("UI_BROWSERS", "chromium,firefox,webkit")
+UI_HEADLESS = env_bool("UI_HEADLESS", True)
+UI_STEP_TIMEOUT = int(os.getenv("UI_STEP_TIMEOUT", "10000"))
+UI_NAVIGATION_TIMEOUT = int(os.getenv("UI_NAVIGATION_TIMEOUT", "30000"))
+UI_TRACE = env_bool("UI_TRACE", True)
+UI_VIDEO = env_bool("UI_VIDEO", False)
+# 浏览器实例资源开销远高于接口用例，UI 用例并发单独限流
+UI_MAX_WORKERS = int(os.getenv("UI_MAX_WORKERS", "2"))
+# UI 失败产物（截图/trace/录屏）本地落盘目录，供平台内直接预览
+UI_ARTIFACT_DIR = Path(os.getenv("UI_ARTIFACT_DIR", BASE_DIR / "var" / "ui-artifacts"))
+# 登录态复用：auto=读会话目录下的 session_state.json，留空则不复用，也可填绝对路径
+UI_STORAGE_STATE = os.getenv("UI_STORAGE_STATE", "auto")
+# 登录态（storage_state）存放根目录，执行时按项目分目录下发
+UI_SESSION_DIR = Path(os.getenv("UI_SESSION_DIR", BASE_DIR / "var" / "ui-sessions"))
+# 登录态文件保留天数：会话文件含账号凭据，过期即清理
+UI_SESSION_RETENTION_DAYS = int(os.getenv("UI_SESSION_RETENTION_DAYS", "7"))
+# UI 用例失败后自动重跑次数，仅在重跑通过时标记为 flaky，不计入失败
+UI_FLAKY_RETRY = int(os.getenv("UI_FLAKY_RETRY", "1"))
+# UI 产物保留天数，成功用例的产物执行结束即清理
+UI_ARTIFACT_RETENTION_DAYS = int(os.getenv("UI_ARTIFACT_RETENTION_DAYS", "14"))
+# UI 用例独立队列，避免浏览器任务挤占接口用例的 worker
+UI_QUEUE = os.getenv("UI_QUEUE", "ui")
 
 LOGGING = {
     "version": 1,

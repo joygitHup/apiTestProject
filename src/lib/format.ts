@@ -13,9 +13,13 @@ export const runStatusMap: Record<RunStatus, { label: string; variant: BadgeVari
 
 export const failureTypeMap: Record<string, { label: string; variant: BadgeVariant }> = {
   code_defect: { label: '代码缺陷', variant: 'error' },
-  env_issue: { label: '环境问题', variant: 'warning' },
+  env_issue: { label: '环境不可达', variant: 'warning' },
   data_issue: { label: '数据问题', variant: 'info' },
   api_change: { label: '接口变更', variant: 'warning' },
+  locator_failed: { label: '定位失败', variant: 'error' },
+  element_timeout: { label: '元素超时', variant: 'error' },
+  assert_mismatch: { label: '断言不符', variant: 'error' },
+  page_error: { label: '页面异常', variant: 'warning' },
 };
 
 export function formatDateTime(value?: string | null): string {

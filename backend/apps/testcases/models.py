@@ -18,6 +18,10 @@ class TestCase(TimeStampedModel):
         ACTIVE = "active", "启用"
         DISABLED = "disabled", "禁用"
 
+    class Kind(models.TextChoices):
+        API = "api", "接口用例"
+        UI = "ui", "UI 用例"
+
     class Mode(models.TextChoices):
         AST = "ast", "可视化编排"
         CODE = "code", "代码模式"
@@ -43,7 +47,12 @@ class TestCase(TimeStampedModel):
     )
     tags = models.JSONField("标签", default=list, blank=True)
     description = models.CharField("描述", max_length=255, blank=True)
+    kind = models.CharField(
+        "用例类型", max_length=8, choices=Kind.choices, default=Kind.API, db_index=True
+    )
     mode = models.CharField("模式", max_length=8, choices=Mode.choices, default=Mode.AST)
+    # UI 用例执行参数：browsers/viewport/headless/base_url 等，接口用例留空
+    ui_config = models.JSONField("UI 配置", default=dict, blank=True)
     steps = models.JSONField("步骤 AST", default=list, blank=True)
     setup_steps = models.JSONField("前置步骤", default=list, blank=True)
     teardown_steps = models.JSONField("后置步骤", default=list, blank=True)

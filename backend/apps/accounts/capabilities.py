@@ -28,6 +28,8 @@ CAPABILITY_GROUPS = [
         "items": [
             {"code": "case:read", "label": "查看用例"},
             {"code": "case:write", "label": "编排用例、单用例执行"},
+            {"code": "uielement:read", "label": "查看 UI 元素库"},
+            {"code": "uielement:write", "label": "管理 UI 元素库"},
         ],
     },
     {

@@ -1,17 +1,16 @@
 """执行报告查询、取消、重跑、删除、导出与 Allure 在线报告。"""
 import csv
 import io
-import json
 import mimetypes
-import time
 from datetime import timedelta
 from hmac import compare_digest
+from pathlib import Path
 
 from django.conf import settings
 from django.core import signing
 from django.db.models import Count, Max, Q, Sum
 from django.db.models.functions import TruncDate
-from django.http import FileResponse, HttpResponse, StreamingHttpResponse
+from django.http import FileResponse, HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -139,7 +138,11 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
             target_name=run.code,
             detail={"run_id": run.id},
         )
+        from apps.executions.services import remove_ui_artifacts
+
+        run_id = run.id
         run.delete()
+        remove_ui_artifacts(run_id)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=False, methods=["post"], url_path="bulk-delete")
@@ -154,8 +157,12 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
             status__in=[TestRun.Status.PENDING, TestRun.Status.RUNNING]
         )
         deleted = 0
+        from apps.executions.services import remove_ui_artifacts
+
         for run in queryset:
+            run_id = run.id
             run.delete()
+            remove_ui_artifacts(run_id)
             deleted += 1
         self.log_action(
             action="批量删除执行记录",
@@ -540,7 +547,12 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
                 case_name=Max("case_name"),
                 module=Max("module"),
                 runs=Count("id"),
-                passed=Count("id", filter=Q(status=CaseResult.Status.PASSED)),
+                # 偶发通过（自动重跑成功）单独统计，避免把「抖动」算成干净通过
+                passed=Count(
+                    "id",
+                    filter=Q(status=CaseResult.Status.PASSED, flaky=False),
+                ),
+                flaky=Count("id", filter=Q(flaky=True)),
                 failed=Count(
                     "id",
                     filter=Q(
@@ -549,12 +561,14 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
                 ),
                 skipped=Count("id", filter=Q(status=CaseResult.Status.SKIPPED)),
             )
-            .filter(runs__gte=2, passed__gt=0, failed__gt=0)
+            .filter(runs__gte=2)
+            # 偶发通过（首轮失败重跑成功）同样属于不稳定信号，不能漏掉
+            .filter(Q(failed__gt=0) | Q(flaky__gt=0))
         )
 
         items = []
         for row in rows:
-            executed = row["passed"] + row["failed"]
+            executed = row["passed"] + row["flaky"] + row["failed"]
             items.append(
                 {
                     "case_id": row["case_id"],
@@ -562,14 +576,25 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
                     "module": row["module"],
                     "runs": row["runs"],
                     "passed": row["passed"],
+                    "flaky": row["flaky"],
                     "failed": row["failed"],
                     "skipped": row["skipped"],
-                    "pass_rate": round(row["passed"] / executed * 100, 1)
+                    "pass_rate": round(
+                        (row["passed"] + row["flaky"]) / executed * 100, 1
+                    )
                     if executed
                     else 0.0,
-                    # 不稳定度：通过/失败双向往返占比，50 通过 50 失败时为 100
+                    # 不稳定度：失败与偶发各算一次抖动，50% 通过 50% 失败为 100；
+                    # 偶发通过（重跑成功）计入「通过向」，否则自动重跑的抖动会被漏掉
                     "flaky_score": round(
-                        min(row["passed"], row["failed"]) * 2 / row["runs"] * 100, 1
+                        min(
+                            row["passed"] + row["flaky"],
+                            row["failed"] + row["flaky"],
+                        )
+                        * 2
+                        / row["runs"]
+                        * 100,
+                        1,
                     )
                     if row["runs"]
                     else 0.0,
@@ -641,49 +666,70 @@ class TestRunViewSet(AuditMixin, viewsets.ReadOnlyModelViewSet):
         )
         return Response(CaseResultSerializer(result).data)
 
-    @action(detail=True, methods=["get"], url_path="events")
-    def events(self, request, pk=None):
-        """SSE 实时事件流：推送执行进度，前端据此展示实时日志。"""
+    @action(detail=True, methods=["get"], url_path="artifacts")
+    def artifacts(self, request, pk=None):
+        """UI 用例失败产物（截图/trace/录屏），按浏览器维度返回。"""
+        from apps.executions.models import CaseArtifact
+        from apps.executions.serializers import CaseArtifactSerializer
+
         run = self.get_object()
-        run_id = run.id
-        terminal = {
-            TestRun.Status.PASSED,
-            TestRun.Status.FAILED,
-            TestRun.Status.CANCELLED,
-            TestRun.Status.ERROR,
+        rows = CaseArtifact.objects.filter(run=run).order_by("case_id", "browser", "kind")
+        browser = request.query_params.get("browser")
+        if browser:
+            rows = rows.filter(browser=browser)
+        case_id = request.query_params.get("case")
+        if case_id:
+            rows = rows.filter(case_id=case_id)
+        kind = request.query_params.get("kind")
+        if kind:
+            rows = rows.filter(kind=kind)
+        serializer = CaseArtifactSerializer(rows, many=True, context={"request": request})
+        browsers = sorted(
+            {item.browser for item in CaseArtifact.objects.filter(run=run) if item.browser}
+        )
+        return Response({"browsers": browsers, "results": serializer.data})
+
+    @action(
+        detail=True,
+        methods=["get"],
+        url_path=r"artifacts/(?P<artifact_id>\d+)/download",
+    )
+    def artifact_download(self, request, pk=None, artifact_id=None):
+        """按需返回产物文件：截图/录屏内联预览，trace 作为附件下载。"""
+        from apps.executions.models import CaseArtifact
+
+        run = self.get_object()
+        artifact = CaseArtifact.objects.filter(run=run, id=artifact_id).first()
+        if artifact is None:
+            return Response(
+                {"message": "产物不存在"}, status=status.HTTP_404_NOT_FOUND
+            )
+        root = settings.UI_ARTIFACT_DIR.resolve()
+        try:
+            target = Path(artifact.file_path).resolve()
+        except OSError:
+            target = None
+        if target is None or not target.is_relative_to(root) or not target.is_file():
+            return Response(
+                {"message": "产物文件不可用"}, status=status.HTTP_404_NOT_FOUND
+            )
+        inline = artifact.kind in {
+            CaseArtifact.Kind.SCREENSHOT,
+            CaseArtifact.Kind.VIDEO,
         }
-        once = request.query_params.get("once") in {"1", "true", "yes"}
-        max_seconds = 300
-
-        def stream():
-            started = time.time()
-            while True:
-                payload = get_run_status(run_id) or {}
-                current = TestRun.objects.filter(id=run_id).values(
-                    "status",
-                    "total",
-                    "passed",
-                    "failed",
-                    "skipped",
-                    "error_count",
-                    "pass_rate",
-                    "duration_ms",
-                ).first()
-                if current:
-                    payload = {**current, **payload, "run_id": run_id}
-                yield f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
-                if once:
-                    return
-                if payload.get("status") in terminal:
-                    return
-                if time.time() - started > max_seconds:
-                    return
-                time.sleep(1.0)
-
-        response = StreamingHttpResponse(stream(), content_type="text/event-stream")
-        response["Cache-Control"] = "no-cache"
-        response["X-Accel-Buffering"] = "no"
-        return response
+        content_type = (
+            "image/png"
+            if artifact.kind == CaseArtifact.Kind.SCREENSHOT
+            else "video/webm"
+            if artifact.kind == CaseArtifact.Kind.VIDEO
+            else "application/zip"
+        )
+        return FileResponse(
+            open(target, "rb"),
+            content_type=content_type,
+            as_attachment=not inline,
+            filename=target.name if not inline else None,
+        )
 
     @action(detail=True, methods=["get"], url_path="report")
     def report(self, request, pk=None):
@@ -751,7 +797,8 @@ class SchedulerStatusView(APIView):
 
         workers = []
         try:
-            for item in current_app.control.ping(timeout=1.0) or []:
+            # 超时放宽：worker 正忙于执行长任务时 ping 响应可能偏慢
+            for item in current_app.control.ping(timeout=3.0) or []:
                 for name in item:
                     workers.append({"name": name, "status": "online"})
         except Exception:

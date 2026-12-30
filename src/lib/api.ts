@@ -189,8 +189,50 @@ export async function apiRequest<T>(
   return payload as T;
 }
 
-export async function downloadFile(path: string, filename: string): Promise<void> {
+export interface SsoConfig {
+  enabled: boolean;
+  provider_name: string;
+  force_sso: boolean;
+  auto_create_user: boolean;
+}
+
+/** 登录页读取统一身份认证开关（无需登录态）。 */
+export function fetchSsoConfig(): Promise<SsoConfig> {
+  return apiRequest<SsoConfig>('/auth/sso/config/');
+}
+
+/** 发起统一身份认证：由后端生成带 PKCE 的授权地址后整页跳转。 */
+export async function startSsoLogin(nextPath?: string): Promise<void> {
+  const next = nextPath ?? `${window.location.pathname}${window.location.search}`;
+  const data = await apiRequest<{ authorize_url: string }>('/auth/sso/authorize/', {
+    params: { origin: window.location.origin, next },
+  });
+  window.location.assign(data.authorize_url);
+}
+
+/** 以登录态拉取二进制资源（如失败截图/录屏），返回可直接预览的临时地址。 */
+export async function fetchObjectUrl(path: string): Promise<string> {
   const url = `${API_BASE}${path}`;
+  const send = (token: string | null) => fetch(url, { headers: buildHeaders(token) });
+
+  let response: Response;
+  try {
+    response = await send(tokenStore.access);
+    if (response.status === 401) {
+      const fresh = await refreshAccessToken();
+      if (fresh) response = await send(fresh);
+    }
+  } catch {
+    throw new ApiError('无法连接后端服务，请确认 backend 已启动', 0);
+  }
+  if (response.status === 401) handleUnauthorized(path);
+  if (!response.ok) {
+    throw new ApiError('产物加载失败', response.status);
+  }
+  return URL.createObjectURL(await response.blob());
+}
+
+export async function downloadFile(path: string, filename: string): Promise<void> {  const url = `${API_BASE}${path}`;
   const send = (token: string | null) =>
     fetch(url, { headers: buildHeaders(token) });
 

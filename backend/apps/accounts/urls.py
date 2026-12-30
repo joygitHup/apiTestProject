@@ -10,6 +10,12 @@ from apps.accounts.views import (
     RoleViewSet,
     UserViewSet,
 )
+from apps.accounts.sso_views import (
+    SsoAuthorizeView,
+    SsoCallbackView,
+    SsoConfigView,
+    SsoExchangeView,
+)
 
 app_name = "accounts"
 
@@ -23,5 +29,10 @@ urlpatterns = [
     path("refresh/", TokenRefreshView.as_view(), name="refresh"),
     path("me/", MeView.as_view(), name="me"),
     path("change-password/", ChangePasswordView.as_view(), name="change-password"),
+    # 统一身份认证（OIDC 授权码 + PKCE）
+    path("sso/config/", SsoConfigView.as_view(), name="sso-config"),
+    path("sso/authorize/", SsoAuthorizeView.as_view(), name="sso-authorize"),
+    path("sso/callback/", SsoCallbackView.as_view(), name="sso-callback"),
+    path("sso/exchange/", SsoExchangeView.as_view(), name="sso-exchange"),
     path("", include(router.urls)),
 ]

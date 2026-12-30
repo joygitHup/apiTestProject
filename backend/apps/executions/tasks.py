@@ -207,6 +207,26 @@ def dispatch_scheduled_suites():
 
 
 @shared_task
+def cleanup_ui_artifacts():
+    """按保留期清理 UI 失败产物（截图/trace/录屏），控制磁盘占用。"""
+    from apps.executions.services import cleanup_expired_ui_artifacts
+
+    result = cleanup_expired_ui_artifacts()
+    logger.info("UI 产物清理完成: %s", result)
+    return result
+
+
+@shared_task
+def cleanup_ui_sessions():
+    """按保留期清理过期的 UI 登录态文件（含账号凭据）。"""
+    from apps.executions.services import cleanup_expired_ui_sessions
+
+    result = cleanup_expired_ui_sessions()
+    logger.info("UI 登录态清理完成: %s", result)
+    return result
+
+
+@shared_task
 def cleanup_expired_runs():
     """按报告保留天数清理过期执行记录及其报告文件。"""
     from apps.common.models import SystemSetting

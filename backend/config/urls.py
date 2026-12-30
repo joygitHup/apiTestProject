@@ -14,6 +14,7 @@ urlpatterns = [
     path("api/v1/", include("apps.apis.urls")),
     path("api/v1/", include("apps.datasets.urls")),
     path("api/v1/", include("apps.testcases.urls")),
+    path("api/v1/", include("apps.uiauto.urls")),
     path("api/v1/", include("apps.suites.urls")),
     path("api/v1/", include("apps.executions.urls")),
     path("api/v1/", include("apps.notifications.urls")),

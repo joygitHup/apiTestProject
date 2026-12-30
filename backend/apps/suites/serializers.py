@@ -13,10 +13,11 @@ class SuiteCaseSerializer(serializers.ModelSerializer):
     case_name = serializers.CharField(source="case.name", read_only=True)
     module = serializers.CharField(source="case.module", read_only=True)
     priority = serializers.CharField(source="case.priority", read_only=True)
+    case_kind = serializers.CharField(source="case.kind", read_only=True)
 
     class Meta:
         model = SuiteCase
-        fields = ["id", "case", "case_name", "module", "priority", "order"]
+        fields = ["id", "case", "case_name", "module", "priority", "case_kind", "order"]
         read_only_fields = ["order"]
 
 
@@ -25,6 +26,7 @@ class TestSuiteSerializer(serializers.ModelSerializer):
     environment_name = serializers.CharField(source="environment.name", read_only=True)
     case_items = SuiteCaseSerializer(source="suite_cases", many=True, read_only=True)
     case_count = serializers.SerializerMethodField()
+    case_kinds = serializers.SerializerMethodField()
     next_run_at = serializers.SerializerMethodField()
     case_ids = serializers.ListField(
         child=serializers.IntegerField(), write_only=True, required=False
@@ -52,6 +54,7 @@ class TestSuiteSerializer(serializers.ModelSerializer):
             "last_status",
             "next_run_at",
             "case_count",
+            "case_kinds",
             "case_items",
             "case_ids",
             "created_at",
@@ -67,6 +70,15 @@ class TestSuiteSerializer(serializers.ModelSerializer):
 
     def get_case_count(self, obj) -> int:
         return obj.suite_cases.count()
+
+    def get_case_kinds(self, obj) -> list[str]:
+        """套件内用例类型（api/ui），便于列表区分接口套件与 UI 套件。"""
+        kinds = set(
+            obj.suite_cases.exclude(case__isnull=True)
+            .values_list("case__kind", flat=True)
+            .distinct()
+        )
+        return [kind for kind in ("api", "ui") if kind in kinds]
 
     def get_next_run_at(self, obj):
         """启用定时且表达式合法时，返回下一次执行时间。"""

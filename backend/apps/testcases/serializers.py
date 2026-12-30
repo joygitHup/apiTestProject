@@ -3,6 +3,7 @@ from rest_framework import serializers
 
 from apps.accounts.serializers import UserBriefSerializer
 from apps.testcases.models import TestCase
+from apps.uiauto.schema import validate_ui_config, validate_ui_step_list
 
 HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 ASSERTION_TYPES = {
@@ -75,7 +76,9 @@ class TestCaseSerializer(serializers.ModelSerializer):
             "status",
             "tags",
             "description",
+            "kind",
             "mode",
+            "ui_config",
             "steps",
             "setup_steps",
             "teardown_steps",
@@ -113,7 +116,12 @@ class TestCaseSerializer(serializers.ModelSerializer):
         ]
 
     def validate_steps(self, value):
-        return validate_step_list(value, "步骤")
+        # 具体规则依赖用例类型（接口/UI），在 validate() 中按 kind 校验
+        if value in (None, ""):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("步骤必须为数组")
+        return value
 
     def get_primary_api(self, obj):
         """首个引用接口的步骤对应的接口信息，用于列表区分同接口下的多条用例。"""
@@ -134,15 +142,37 @@ class TestCaseSerializer(serializers.ModelSerializer):
             return cache[key]
         return None
 
-    def validate_setup_steps(self, value):
-        return validate_step_list(value, "前置步骤")
-
-    def validate_teardown_steps(self, value):
-        return validate_step_list(value, "后置步骤")
-
     def validate(self, attrs):
+        kind = attrs.get("kind", getattr(self.instance, "kind", TestCase.Kind.API))
         mode = attrs.get("mode", getattr(self.instance, "mode", TestCase.Mode.AST))
         code = attrs.get("code", getattr(self.instance, "code", ""))
+
+        if kind == TestCase.Kind.UI:
+            try:
+                attrs["ui_config"] = validate_ui_config(
+                    attrs.get("ui_config", getattr(self.instance, "ui_config", {}))
+                )
+            except ValueError as exc:
+                raise serializers.ValidationError({"ui_config": str(exc)})
+
+        for field, label in (
+            ("steps", "步骤"),
+            ("setup_steps", "前置步骤"),
+            ("teardown_steps", "后置步骤"),
+        ):
+            if field not in attrs:
+                continue
+            if kind == TestCase.Kind.UI:
+                try:
+                    attrs[field] = validate_ui_step_list(attrs[field], label)
+                except ValueError as exc:
+                    raise serializers.ValidationError({field: str(exc)})
+            else:
+                try:
+                    attrs[field] = validate_step_list(attrs[field], label)
+                except serializers.ValidationError as exc:
+                    raise serializers.ValidationError({field: exc.detail})
+
         if mode == TestCase.Mode.CODE and not (code or "").strip():
             raise serializers.ValidationError({"code": "代码模式下必须提供测试代码"})
         data_driven = attrs.get(

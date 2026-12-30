@@ -9,6 +9,7 @@ import {
   Globe,
   FlaskConical,
   FileText,
+  Crosshair,
   Database,
   Layers,
   PlayCircle,
@@ -29,6 +30,7 @@ const navItems = [
   { href: '/apis', label: '接口管理', icon: Globe },
   { href: '/mock-rules', label: 'Mock 规则', icon: FlaskConical },
   { href: '/testcases', label: '用例编排', icon: FileText },
+  { href: '/ui-elements', label: 'UI 元素库', icon: Crosshair },
   { href: '/datasets', label: '数据管理', icon: Database },
   { href: '/suites', label: '测试套件', icon: Layers },
   { href: '/runs', label: '执行报告', icon: PlayCircle },
@@ -58,8 +60,8 @@ export function AppSidebar({ onNavigate }: { onNavigate?: () => void }) {
           <Bug className="h-4.5 w-4.5 text-white" />
         </div>
         <div>
-          <h1 className="text-sm font-semibold text-white">APITest</h1>
-          <p className="text-[10px] text-slate-500">接口自动化测试平台</p>
+          <h1 className="text-sm font-semibold text-white">TestHub</h1>
+          <p className="text-[10px] text-slate-500">接口 &amp; UI 自动化</p>
         </div>
       </div>
 

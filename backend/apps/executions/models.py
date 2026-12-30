@@ -118,9 +118,13 @@ class CaseResult(models.Model):
     class FailureType(models.TextChoices):
         UNKNOWN = "", "未分类"
         CODE_DEFECT = "code_defect", "代码缺陷"
-        ENV_ISSUE = "env_issue", "环境问题"
+        ENV_ISSUE = "env_issue", "环境不可达"
         DATA_ISSUE = "data_issue", "数据问题"
         API_CHANGE = "api_change", "接口变更"
+        LOCATOR_FAILED = "locator_failed", "定位失败"
+        ELEMENT_TIMEOUT = "element_timeout", "元素超时"
+        ASSERT_MISMATCH = "assert_mismatch", "断言不符"
+        PAGE_ERROR = "page_error", "页面异常"
 
     run = models.ForeignKey(
         TestRun, verbose_name="执行记录", on_delete=models.CASCADE, related_name="case_results"
@@ -148,6 +152,10 @@ class CaseResult(models.Model):
         blank=True,
     )
     steps = models.JSONField("步骤结果", default=list, blank=True)
+    # 跨浏览器矩阵：{"chromium": "passed", "webkit": "failed"}，仅在 UI 执行时有值
+    browser_results = models.JSONField("浏览器结果矩阵", default=dict, blank=True)
+    # 偶发失败：首轮失败、自动重跑通过，不计入失败统计
+    flaky = models.BooleanField("偶发失败", default=False)
     order = models.PositiveIntegerField("排序", default=0)
 
     class Meta:
@@ -159,3 +167,44 @@ class CaseResult(models.Model):
 
     def __str__(self) -> str:
         return f"{self.run_id} - {self.case_name}"
+
+
+class CaseArtifact(models.Model):
+    """UI 用例失败产物：失败截图 / Playwright trace / 录屏，按浏览器区分。"""
+
+    class Kind(models.TextChoices):
+        SCREENSHOT = "screenshot", "失败截图"
+        TRACE = "trace", "Trace"
+        VIDEO = "video", "录屏"
+
+    run = models.ForeignKey(
+        TestRun,
+        verbose_name="执行记录",
+        on_delete=models.CASCADE,
+        related_name="artifacts",
+    )
+    case_result = models.ForeignKey(
+        CaseResult,
+        verbose_name="用例结果",
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="artifacts",
+    )
+    case_id = models.IntegerField("用例ID", null=True, blank=True)
+    case_name = models.CharField("用例名称", max_length=128, blank=True)
+    browser = models.CharField("浏览器", max_length=16, blank=True)
+    kind = models.CharField("产物类型", max_length=16, choices=Kind.choices)
+    file_path = models.CharField("文件路径", max_length=500)
+    size = models.PositiveIntegerField("大小(字节)", default=0)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "case_artifact"
+        verbose_name = "用例产物"
+        verbose_name_plural = verbose_name
+        ordering = ["id"]
+        indexes = [models.Index(fields=["run", "case_result"])]
+
+    def __str__(self) -> str:
+        return f"{self.run_id} - {self.case_name} - {self.browser}/{self.kind}"

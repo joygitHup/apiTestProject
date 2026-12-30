@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Download,
@@ -18,7 +18,6 @@ import {
   GitCompare,
   Activity,
   ExternalLink,
-  Terminal,
   Mail,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -50,10 +49,9 @@ import { useApi } from '@/hooks/use-api';
 import { useCapability } from '@/lib/capability';
 import { readUrlParams, writeUrlParams } from '@/hooks/use-url-filters';
 import {
-  API_BASE,
   apiRequest,
   downloadFile,
-  tokenStore,
+  fetchObjectUrl,
   type Paginated,
 } from '@/lib/api';
 import {
@@ -62,7 +60,16 @@ import {
   formatDuration,
   runStatusMap,
 } from '@/lib/format';
-import type { CaseResult, DashboardSummary, NotificationLog, TestRun } from '@/lib/types';
+import type {
+  CaseArtifact,
+  CaseArtifactList,
+  CaseResult,
+  DashboardSummary,
+  NotificationLog,
+  RunGroupStat,
+  RunStatus,
+  TestRun,
+} from '@/lib/types';
 
 const triggerLabels: Record<string, string> = { manual: '手动', cron: '定时', ci: 'CI' };
 const triggerColors: Record<string, string> = {
@@ -128,12 +135,13 @@ interface ComparePayload {
   changes: CompareChange[];
 }
 
+// 失败分类下拉直接由 failureTypeMap 派生，避免与展示映射两处维护导致漂移
 const failureOptions = [
   { value: '', label: '未分类' },
-  { value: 'code_defect', label: '代码缺陷' },
-  { value: 'env_issue', label: '环境问题' },
-  { value: 'data_issue', label: '数据问题' },
-  { value: 'api_change', label: '接口变更' },
+  ...Object.entries(failureTypeMap).map(([value, item]) => ({
+    value,
+    label: item.label,
+  })),
 ];
 
 function RunCases({ runId }: { runId: number }) {
@@ -180,7 +188,26 @@ function RunCases({ runId }: { runId: number }) {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-medium text-slate-700">{result.case_name}</span>
+                {result.case_kind && (
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      result.case_kind === 'ui'
+                        ? 'bg-emerald-50 text-emerald-600'
+                        : 'bg-blue-50 text-blue-600'
+                    }`}
+                  >
+                    {result.case_kind === 'ui' ? 'UI' : '接口'}
+                  </span>
+                )}
                 <StatusBadge variant={status.variant}>{status.label}</StatusBadge>
+                {result.flaky && (
+                  <span
+                    className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-600"
+                    title="首轮失败，自动重跑通过，不计入失败统计"
+                  >
+                    偶发通过
+                  </span>
+                )}
                 {result.status !== 'passed' &&
                   (editable ? (
                     <select
@@ -208,6 +235,74 @@ function RunCases({ runId }: { runId: number }) {
                   {result.error_message.split('\n')[0]}
                 </p>
               )}
+              {result.browser_results && Object.keys(result.browser_results).length > 0 && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400">浏览器矩阵</span>
+                  {Object.entries(result.browser_results).map(([browser, browserStatus]) => (
+                    <span
+                      key={browser}
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        browserStatus === 'passed'
+                          ? 'bg-emerald-50 text-emerald-600'
+                          : browserStatus === 'skipped'
+                            ? 'bg-slate-100 text-slate-500'
+                            : 'bg-red-50 text-red-600'
+                      }`}
+                      title={runStatusMap[browserStatus as RunStatus]?.label ?? browserStatus}
+                    >
+                      {browser} · {runStatusMap[browserStatus as RunStatus]?.label ?? browserStatus}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {result.steps && result.steps.length > 0 && (
+                <div className="mt-1.5 space-y-1">
+                  {result.steps.map((group) => (
+                    <div key={group.browser} className="rounded border border-slate-100">
+                      <div className="flex items-center justify-between bg-slate-50/60 px-2 py-1">
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {group.browser} · 逐步结果
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          共 {group.steps.length} 步
+                        </span>
+                      </div>
+                      <div className="max-h-40 overflow-y-auto">
+                        {group.steps.map((step, stepIndex) => (
+                          <div
+                            key={`${group.browser}-${stepIndex}`}
+                            className="flex items-center gap-2 border-t border-slate-50 px-2 py-1 text-[11px] first:border-0"
+                          >
+                            <span className="w-5 shrink-0 text-slate-400">
+                              {stepIndex + 1}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded px-1 py-0.5 text-[10px] ${
+                                step.status === 'passed'
+                                  ? 'bg-emerald-50 text-emerald-600'
+                                  : 'bg-red-50 text-red-600'
+                              }`}
+                            >
+                              {step.status === 'passed' ? '通过' : '失败'}
+                            </span>
+                            <span className="truncate text-slate-600">
+                              {step.name || step.action}
+                            </span>
+                            <span className="ml-auto shrink-0 text-slate-400">
+                              {step.duration_ms} ms
+                            </span>
+                            {step.message && (
+                              <span className="max-w-[45%] truncate text-red-600" title={step.message}>
+                                {step.message.split('\n')[0]}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         );
@@ -216,8 +311,158 @@ function RunCases({ runId }: { runId: number }) {
   );
 }
 
-function CompareDialog({ run, onClose }: { run: TestRun; onClose: () => void }) {
-  const [baselineId, setBaselineId] = useState('');
+/** UI 用例失败产物：按浏览器维度展示截图/trace/录屏，可在平台内直接预览。 */
+function RunArtifacts({ runId }: { runId: number }) {
+  const { data, loading } = useApi<CaseArtifactList>(`/runs/${runId}/artifacts/`);
+  const [thumbs, setThumbs] = useState<Record<number, string>>({});
+  const [preview, setPreview] = useState<CaseArtifact | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const results = data?.results ?? [];
+  // 已生成的对象地址只在组件卸载时统一释放，避免清理时机早于图片/视频渲染导致 ERR_FILE_NOT_FOUND
+  const objectUrlsRef = useRef<string[]>([]);
+
+  useEffect(
+    () => () => {
+      objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      objectUrlsRef.current = [];
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (results.length === 0) return;
+    let cancelled = false;
+    results
+      .filter((item) => item.kind === 'screenshot')
+      .forEach((item) => {
+        if (thumbs[item.id]) return;
+        fetchObjectUrl(`/runs/${runId}/artifacts/${item.id}/download/`)
+          .then((url) => {
+            if (cancelled) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            objectUrlsRef.current.push(url);
+            setThumbs((prev) => ({ ...prev, [item.id]: url }));
+          })
+          .catch(() => undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runId, results, thumbs]);
+
+  useEffect(() => {
+    if (!preview || (preview.kind !== 'screenshot' && preview.kind !== 'video')) {
+      setPreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    fetchObjectUrl(`/runs/${runId}/artifacts/${preview.id}/download/`)
+      .then((objectUrl) => {
+        if (cancelled) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        objectUrlsRef.current.push(objectUrl);
+        setPreviewUrl(objectUrl);
+      })
+      .catch(() => toast.error('产物加载失败'));
+    return () => {
+      cancelled = true;
+    };
+  }, [preview, runId]);
+
+  if (loading || results.length === 0) return null;
+
+  return (
+    <div className="mt-3 rounded border border-slate-200 bg-white p-3">
+      <div className="mb-2 flex items-center gap-2 text-[11px] text-slate-500">
+        <span className="font-medium text-slate-600">UI 失败产物</span>
+        <span>浏览器：{data?.browsers.join(' / ') || '-'}</span>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {results.map((artifact) => (
+          <div
+            key={artifact.id}
+            className="w-40 overflow-hidden rounded border border-slate-200 bg-slate-50"
+          >
+            {artifact.kind === 'screenshot' ? (
+              <button
+                type="button"
+                onClick={() => setPreview(artifact)}
+                className="block w-full"
+                title="点击查看大图"
+              >
+                {thumbs[artifact.id] ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={thumbs[artifact.id]}
+                    alt={`${artifact.case_name} 失败截图`}
+                    className="h-24 w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-24 items-center justify-center text-[11px] text-slate-400">
+                    加载中...
+                  </div>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  if (artifact.kind === 'trace') {
+                    downloadFile(
+                      `/runs/${runId}/artifacts/${artifact.id}/download/`,
+                      `trace_${artifact.case_id}_${artifact.browser}.zip`
+                    ).catch(() => toast.error('trace 下载失败'));
+                  } else {
+                    setPreview(artifact);
+                  }
+                }}
+                className="flex h-24 w-full items-center justify-center text-[11px] text-slate-500 hover:bg-slate-100"
+              >
+                {artifact.kind === 'trace' ? '下载 trace.zip' : '查看录屏'}
+              </button>
+            )}
+            <div className="border-t border-slate-200 bg-white px-2 py-1">
+              <p className="truncate text-[11px] text-slate-600" title={artifact.case_name}>
+                {artifact.case_name}
+              </p>
+              <p className="text-[10px] text-slate-400">
+                {artifact.browser} · {artifact.kind}
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <Dialog open={Boolean(preview)} onOpenChange={(value) => !value && setPreview(null)}>
+        <DialogContent className="max-w-4xl">
+          <DialogHeader>
+            <DialogTitle>
+              {preview?.case_name} · {preview?.browser}
+            </DialogTitle>
+          </DialogHeader>
+          {preview?.kind === 'screenshot' ? (
+            previewUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={previewUrl} alt="失败截图" className="max-h-[70vh] w-full object-contain" />
+            ) : (
+              <LoadingState label="加载截图..." />
+            )
+          ) : previewUrl ? (
+            <video src={previewUrl} controls className="max-h-[70vh] w-full" />
+          ) : (
+            <LoadingState label="加载录屏..." />
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function CompareDialog({ run, onClose }: { run: TestRun; onClose: () => void }) {  const [baselineId, setBaselineId] = useState('');
   const [data, setData] = useState<ComparePayload | null>(null);
   const [loading, setLoading] = useState(false);
   const candidates = useApi<Paginated<TestRun>>(`/runs/?page_size=50&project=${run.project}`);
@@ -326,98 +571,6 @@ function CompareDialog({ run, onClose }: { run: TestRun; onClose: () => void }) 
             )}
           </div>
         )}
-        <div className="flex justify-end">
-          <Button variant="outline" size="sm" onClick={onClose}>
-            关闭
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function LiveLogDialog({ run, onClose }: { run: TestRun; onClose: () => void }) {
-  const [lines, setLines] = useState<string[]>([]);
-  const [liveStatus, setLiveStatus] = useState<string>(run.status);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const start = async () => {
-      try {
-        const response = await fetch(`${API_BASE}/runs/${run.id}/events/`, {
-          headers: tokenStore.access
-            ? { Authorization: `Bearer ${tokenStore.access}` }
-            : {},
-          signal: controller.signal,
-        });
-        if (!response.ok || !response.body) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const parts = buffer.split('\n\n');
-          buffer = parts.pop() ?? '';
-          for (const part of parts) {
-            const line = part
-              .split('\n')
-              .find((item) => item.startsWith('data: '));
-            if (!line) continue;
-            try {
-              const payload = JSON.parse(line.slice(6)) as Record<string, unknown>;
-              const statusText = String(payload.status ?? '');
-              if (statusText) setLiveStatus(statusText);
-              const summary = [
-                new Date().toLocaleTimeString('zh-CN'),
-                statusText,
-                payload.progress !== undefined && payload.progress !== null
-                  ? `进度 ${payload.progress}%`
-                  : '',
-                payload.passed !== undefined
-                  ? `通过 ${payload.passed}/${payload.total ?? '-'}`
-                  : '',
-                payload.message ? String(payload.message) : '',
-              ]
-                .filter(Boolean)
-                .join(' · ');
-              setLines((prev) => [...prev.slice(-199), summary]);
-            } catch {
-              // 忽略无法解析的事件行
-            }
-          }
-        }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          setLines((prev) => [
-            ...prev,
-            `日志流连接失败：${err instanceof Error ? err.message : '未知错误'}`,
-          ]);
-        }
-      }
-    };
-    start();
-    return () => controller.abort();
-  }, [run.id]);
-
-  const status =
-    runStatusMap[(liveStatus || run.status) as TestRun['status']] ?? runStatusMap[run.status];
-
-  return (
-    <Dialog open onOpenChange={(value) => !value && onClose()}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            实时日志 · {run.code}
-            {status && <StatusBadge variant={status.variant}>{status.label}</StatusBadge>}
-          </DialogTitle>
-        </DialogHeader>
-        <pre className="max-h-[420px] min-h-[200px] overflow-y-auto rounded border border-slate-800 bg-slate-900 p-3 font-mono text-[11px] leading-5 text-emerald-300">
-          {lines.length === 0 ? '等待执行事件...' : lines.join('\n')}
-        </pre>
         <div className="flex justify-end">
           <Button variant="outline" size="sm" onClick={onClose}>
             关闭
@@ -549,7 +702,6 @@ export default function RunsPage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [expanded, setExpanded] = useState<number | null>(null);
-  const [logRun, setLogRun] = useState<TestRun | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
@@ -582,7 +734,6 @@ export default function RunsPage() {
       : '/runs/flaky/?days=14&limit=8'
   );
   const runs = useMemo(() => runApi.data?.results ?? [], [runApi.data]);
-  const refreshRuns = runApi.refresh;
 
   // 首次进入从 URL 恢复筛选条件，之后把筛选写回 URL
   useEffect(() => {
@@ -601,12 +752,6 @@ export default function RunsPage() {
       page_size: pageSize,
     });
   }, [search, statusFilter, page, pageSize]);
-
-  useEffect(() => {
-    if (!runs.some((run) => run.status === 'running' || run.status === 'pending')) return;
-    const timer = window.setInterval(refreshRuns, 5000);
-    return () => window.clearInterval(timer);
-  }, [runs, refreshRuns]);
 
   const failedCount = runs.filter((run) => run.status === 'failed').length;
 
@@ -931,6 +1076,7 @@ export default function RunsPage() {
                 </th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">执行ID</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">名称</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">类型</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">环境</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">触发</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-slate-500">状态</th>
@@ -972,6 +1118,26 @@ export default function RunsPage() {
                         <span className="font-mono text-xs font-medium text-blue-600">{run.code}</span>
                       </td>
                       <td className="px-4 py-2.5 text-sm text-slate-700">{run.name}</td>
+                      <td className="px-4 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {run.case_kinds.length === 0 ? (
+                            <span className="text-xs text-slate-400">-</span>
+                          ) : (
+                            run.case_kinds.map((kind) => (
+                              <span
+                                key={kind}
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                  kind === 'ui'
+                                    ? 'bg-emerald-50 text-emerald-600'
+                                    : 'bg-blue-50 text-blue-600'
+                                }`}
+                              >
+                                {kind === 'ui' ? 'UI' : '接口'}
+                              </span>
+                            ))
+                          )}
+                        </div>
+                      </td>
                       <td className="px-4 py-2.5">
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-600">
                           {run.environment_name || '-'}
@@ -1046,14 +1212,6 @@ export default function RunsPage() {
                               <RotateCcw className="h-3.5 w-3.5" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => setLogRun(run)}
-                            title="实时日志"
-                            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-emerald-600"
-                          >
-                            <Terminal className="h-3.5 w-3.5" />
-                          </button>
                           {(run.status === 'passed' ||
                             run.status === 'failed' ||
                             run.status === 'error') && (
@@ -1137,13 +1295,28 @@ export default function RunsPage() {
                     </tr>
                     {expanded === run.id && (
                       <tr className="bg-slate-50/60">
-                        <td colSpan={10} className="px-6 py-4">
+                        <td colSpan={11} className="px-6 py-4">
                           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-medium text-slate-700">用例执行结果</span>
                             <span className="text-[11px] text-slate-400">
                               触发人 {run.triggered_by_name || '-'} · 开始 {formatDateTime(run.started_at)} ·
                               结束 {formatDateTime(run.finished_at)}
                             </span>
+                            {run.options?.queue ? (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                                队列 {String(run.options.queue)}
+                              </span>
+                            ) : null}
+                            {Array.isArray(run.options?.groups) && run.options.groups.length > 0 && (
+                              <span className="text-[11px] text-slate-400">
+                                {(run.options.groups as RunGroupStat[])
+                                  .map(
+                                    (group) =>
+                                      `${group.name.toUpperCase()} ${group.cases} 例/${group.workers} 并发/${formatDuration(group.elapsed_ms)}`
+                                  )
+                                  .join(' · ')}
+                              </span>
+                            )}
                             {run.error_message && (
                               <span className="font-mono text-[11px] text-red-500">
                                 {run.error_message.split('\n')[0]}
@@ -1151,6 +1324,7 @@ export default function RunsPage() {
                             )}
                           </div>
                           <RunCases runId={run.id} />
+                          <RunArtifacts runId={run.id} />
                         </td>
                       </tr>
                     )}
@@ -1179,7 +1353,6 @@ export default function RunsPage() {
         </div>
       )}
 
-      {logRun && <LiveLogDialog run={logRun} onClose={() => setLogRun(null)} />}
       {notifyRun && <NotifyDialog run={notifyRun} onClose={() => setNotifyRun(null)} />}
       {compareRun && (
         <CompareDialog run={compareRun} onClose={() => setCompareRun(null)} />

@@ -15,6 +15,7 @@ import {
   Power,
   X,
   HelpCircle,
+  Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -32,7 +33,14 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useProjects } from '@/components/project-provider';
+import {
+  TARGET_ACTIONS,
+  UiStepsEditor,
+  describeUiStep,
+  emptyUiStep,
+} from '@/components/ui-steps-editor';
 import { useApi } from '@/hooks/use-api';
+import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import { useCapability } from '@/lib/capability';
 import { readUrlParams, writeUrlParams } from '@/hooks/use-url-filters';
 import { apiRequest, type Paginated } from '@/lib/api';
@@ -40,11 +48,27 @@ import { formatRelative, runStatusMap } from '@/lib/format';
 import type {
   ApiDefinition,
   AstStep,
+  BrowserName,
   DataSet,
   Environment,
   HttpMethod,
   TestCase,
+  UiDryRunResult,
+  UiElement,
+  UiStep,
 } from '@/lib/types';
+
+const BROWSER_OPTIONS: Array<{ value: BrowserName; label: string }> = [
+  { value: 'chromium', label: 'Chromium' },
+  { value: 'firefox', label: 'Firefox' },
+  { value: 'webkit', label: 'WebKit' },
+];
+
+const KIND_TABS: Array<{ value: 'all' | 'api' | 'ui'; label: string }> = [
+  { value: 'all', label: '全部用例' },
+  { value: 'api', label: '接口用例' },
+  { value: 'ui', label: 'UI 用例' },
+];
 
 const priorityColors: Record<string, string> = {
   P0: 'bg-red-100 text-red-700',
@@ -122,6 +146,64 @@ const assertionTypeLabels: Record<ExtraAssertionForm['type'], string> = {
 
 const operatorOptions = ['eq', 'ne', 'contains', 'gt', 'gte', 'lt', 'lte', 'in', 'not_in'];
 
+/** UI 步骤提交前清理：补齐默认值、校验必填项，避免后端校验失败。 */
+function buildUiSteps(steps: UiStep[]): UiStep[] {
+  return steps.map((step, index) => {
+    if (step.action === 'goto' && !(step.path || step.url)) {
+      throw new Error(`第 ${index + 1} 步需要页面路径`);
+    }
+    if (step.action === 'wait' && !step.ms) {
+      throw new Error(`第 ${index + 1} 步需要等待时长`);
+    }
+    if (step.action === 'press' && !step.key) {
+      throw new Error(`第 ${index + 1} 步需要按键`);
+    }
+    if (step.action === 'fill' && (step.value === undefined || step.value === '')) {
+      throw new Error(`第 ${index + 1} 步需要填写输入值`);
+    }
+    const next: UiStep = { ...step, name: step.name?.trim() || `步骤${index + 1}` };
+    const assertType = step.assert?.type ?? '';
+    const needsTarget =
+      TARGET_ACTIONS.has(step.action) ||
+      (step.action === 'expect' && !['url', 'title'].includes(assertType));
+    if (needsTarget) {
+      const target = step.target ?? {};
+      if (target.element_id) {
+        next.target = { element_id: Number(target.element_id) };
+      } else {
+        const locator = target.locator ?? target.locators?.[0];
+        if (!locator || !String(locator.value ?? '').trim()) {
+          throw new Error(`第 ${index + 1} 步需要选择目标元素或填写定位器`);
+        }
+        next.target = {
+          locator: { ...locator, value: String(locator.value).trim() },
+        };
+      }
+    } else {
+      delete next.target;
+    }
+    if (step.action === 'expect') {
+      const assertion = step.assert ?? { type: 'visible' };
+      const expected = assertion.expected;
+      const numeric =
+        typeof expected === 'string' && /^-?\d+$/.test(expected.trim());
+      const cleanAssert: Record<string, unknown> = { ...assertion };
+      if (expected === undefined || expected === '') {
+        delete cleanAssert.expected;
+      } else if (numeric) {
+        cleanAssert.expected = Number(expected);
+      }
+      if (assertion.type !== 'attribute') delete cleanAssert.name;
+      next.assert = cleanAssert as unknown as UiStep['assert'];
+    }
+    const record = next as unknown as Record<string, unknown>;
+    Object.keys(record).forEach((key) => {
+      if (record[key] === undefined || record[key] === '') delete record[key];
+    });
+    return next;
+  });
+}
+
 const emptyForm = {
   name: '',
   module: '默认模块',
@@ -134,7 +216,9 @@ export default function TestCasesPage() {
   const { selectedId, selected } = useProjects();
   const can = useCapability();
   const canWrite = can('case:write');
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  // 查询用防抖值，避免每次按键都重建请求
+  const search = useDebouncedValue(searchInput.trim());
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const confirm = useConfirm();
@@ -153,9 +237,23 @@ export default function TestCasesPage() {
   const [runCase, setRunCase] = useState<TestCase | null>(null);
   const [runEnvId, setRunEnvId] = useState('');
   const [running, setRunning] = useState(false);
+  // 步骤试运行：同步跑一遍 UI 步骤，不用等整条套件执行
+  const [dryRunCase, setDryRunCase] = useState<TestCase | null>(null);
+  const [dryRunEnvId, setDryRunEnvId] = useState('');
+  const [dryRunBrowser, setDryRunBrowser] = useState<BrowserName>('chromium');
+  const [dryRunning, setDryRunning] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<UiDryRunResult | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [apiFilter, setApiFilter] = useState<number | null>(null);
+  const [kindFilter, setKindFilter] = useState<'all' | 'api' | 'ui'>('all');
+  const [kind, setKind] = useState<'api' | 'ui'>('api');
+  const [uiSteps, setUiSteps] = useState<UiStep[]>([emptyUiStep()]);
+  const [uiBrowsers, setUiBrowsers] = useState<BrowserName[]>([
+    'chromium',
+    'firefox',
+    'webkit',
+  ]);
 
   const query = useMemo(() => {
     const params = new URLSearchParams({
@@ -165,8 +263,9 @@ export default function TestCasesPage() {
     if (selectedId) params.set('project', String(selectedId));
     if (search) params.set('search', search);
     if (apiFilter) params.set('api_id', String(apiFilter));
+    if (kindFilter !== 'all') params.set('kind', kindFilter);
     return `/testcases/?${params.toString()}`;
-  }, [selectedId, page, pageSize, search, apiFilter]);
+  }, [selectedId, page, pageSize, search, apiFilter, kindFilter]);
 
   const caseApi = useApi<Paginated<TestCase>>(selectedId ? query : null);
   // 命名辅助：项目内全部用例（用于重名与同接口用例提示）
@@ -182,6 +281,11 @@ export default function TestCasesPage() {
   const datasetList = useApi<Paginated<DataSet>>(
     selectedId ? `/datasets/?project=${selectedId}&page_size=200` : null
   );
+  // UI 元素库：UI 用例步骤可从元素库选择目标
+  const uiElementList = useApi<Paginated<UiElement>>(
+    selectedId ? `/ui-elements/?project=${selectedId}&page_size=200` : null
+  );
+  const uiElements = uiElementList.data?.results ?? [];
   const cases = caseApi.data?.results ?? [];
   const allCases = allCaseApi.data?.results ?? [];
   const apis = apiList.data?.results ?? [];
@@ -206,11 +310,17 @@ export default function TestCasesPage() {
 
   // 筛选与分页写入 URL，刷新或分享链接后可恢复
   useEffect(() => {
-    const params = readUrlParams(['search', 'page', 'page_size', 'api_id']);
-    if (params.search) setSearch(params.search);
+    // 搜索条件变化后回到第一页
+    setPage(1);
+  }, [search]);
+
+  useEffect(() => {
+    const params = readUrlParams(['search', 'page', 'page_size', 'api_id', 'kind']);
+    if (params.search) setSearchInput(params.search);
     if (params.page) setPage(Number(params.page));
     if (params.page_size) setPageSize(Number(params.page_size));
     if (params.api_id) setApiFilter(Number(params.api_id));
+    if (params.kind === 'api' || params.kind === 'ui') setKindFilter(params.kind);
   }, []);
 
   useEffect(() => {
@@ -219,13 +329,17 @@ export default function TestCasesPage() {
       page: page > 1 ? page : '',
       page_size: pageSize,
       api_id: apiFilter ? apiFilter : '',
+      kind: kindFilter === 'all' ? '' : kindFilter,
     });
-  }, [search, page, pageSize, apiFilter]);
+  }, [search, page, pageSize, apiFilter, kindFilter]);
 
-  const openCreate = () => {
+  const openCreate = (nextKind: 'api' | 'ui' = 'api') => {
     setEditingId(null);
+    setKind(nextKind);
     setForm(emptyForm);
     setSteps([emptyStep()]);
+    setUiSteps([emptyUiStep()]);
+    setUiBrowsers(['chromium', 'firefox', 'webkit']);
     setSetupText('');
     setTeardownText('');
     setMode('ast');
@@ -237,6 +351,17 @@ export default function TestCasesPage() {
 
   const openEdit = (item: TestCase) => {
     setEditingId(item.id);
+    setKind(item.kind ?? 'api');
+    setUiSteps(
+      item.kind === 'ui' && item.steps.length > 0
+        ? (item.steps as unknown as UiStep[])
+        : [emptyUiStep()]
+    );
+    setUiBrowsers(
+      item.kind === 'ui' && item.ui_config?.browsers?.length
+        ? item.ui_config.browsers
+        : ['chromium', 'firefox', 'webkit']
+    );
     setForm({
       name: item.name,
       module: item.module,
@@ -341,7 +466,11 @@ export default function TestCasesPage() {
     setSaving(true);
     try {
       let payloadSteps: AstStep[] = [];
+      let uiPayloadSteps: UiStep[] = [];
       if (mode === 'ast') {
+        if (kind === 'ui') {
+          uiPayloadSteps = buildUiSteps(uiSteps);
+        } else {
         payloadSteps = steps.map((step, index) => {
           let jsonBody: unknown;
           if (step.body.trim()) {
@@ -478,6 +607,7 @@ export default function TestCasesPage() {
           else delete merged.when;
           return merged;
         });
+        }
       }
       const parseStepJson = (text: string, label: string): AstStep[] => {
         if (!text.trim()) return [];
@@ -503,13 +633,15 @@ export default function TestCasesPage() {
           .map((tag) => tag.trim())
           .filter(Boolean),
         description: form.description,
+        kind,
         mode,
-        steps: payloadSteps,
+        steps: kind === 'ui' ? uiPayloadSteps : payloadSteps,
         setup_steps: setupSteps,
         teardown_steps: teardownSteps,
         code: mode === 'code' ? codeText : '',
         data_driven: dataDriven,
         data_set: dataDriven && dataSetId ? Number(dataSetId) : null,
+        ui_config: kind === 'ui' ? { browsers: uiBrowsers } : {},
       };
       if (dataDriven && !dataSetId) {
         throw new Error('开启数据驱动后必须选择数据集');
@@ -527,6 +659,7 @@ export default function TestCasesPage() {
       setOpen(false);
       setForm(emptyForm);
       setSteps([emptyStep()]);
+      setUiSteps([emptyUiStep()]);
       setSetupText('');
       setTeardownText('');
       setDataDriven(false);
@@ -600,6 +733,34 @@ export default function TestCasesPage() {
     }
   };
 
+  const handleDryRun = async () => {
+    if (!dryRunCase) return;
+    setDryRunning(true);
+    setDryRunResult(null);
+    try {
+      const result = await apiRequest<UiDryRunResult>(
+        `/testcases/${dryRunCase.id}/dry-run/`,
+        {
+          method: 'POST',
+          body: {
+            browser: dryRunBrowser,
+            ...(dryRunEnvId ? { environment: Number(dryRunEnvId) } : {}),
+          },
+        }
+      );
+      setDryRunResult(result);
+      if (result.passed) {
+        toast.success(`试运行通过（${result.elapsed_ms} ms）`);
+      } else {
+        toast.error(result.message ? `试运行失败：${result.message.slice(0, 100)}` : '试运行失败');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '试运行失败');
+    } finally {
+      setDryRunning(false);
+    }
+  };
+
   const handleBulkDelete = async () => {
     if (selectedIds.length === 0) return;
     const confirmed = await confirm({
@@ -643,9 +804,17 @@ export default function TestCasesPage() {
         description={`${selected?.name ?? ''} 的测试用例，JSON AST 编排并可直接执行`}
         actions={
           canWrite ? (
-            <Button size="sm" onClick={openCreate}>
+            // 只保留一个入口：按当前标签页预选用例类型，类型仍可在弹窗内切换
+            <Button
+              size="sm"
+              onClick={() => openCreate(kindFilter === 'ui' ? 'ui' : 'api')}
+            >
               <Plus className="mr-1.5 h-3.5 w-3.5" />
-              新建用例
+              {kindFilter === 'ui'
+                ? '新建 UI 用例'
+                : kindFilter === 'api'
+                  ? '新建接口用例'
+                  : '新建用例'}
             </Button>
           ) : (
             <span className="text-xs text-slate-400">只读角色不可编辑用例</span>
@@ -653,16 +822,34 @@ export default function TestCasesPage() {
         }
       />
 
+      <div className="mb-3 flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1 w-fit">
+        {KIND_TABS.map((tab) => (
+          <button
+            key={tab.value}
+            type="button"
+            onClick={() => {
+              setKindFilter(tab.value);
+              setPage(1);
+              setSelectedIds([]);
+            }}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              kindFilter === tab.value
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
       <div className="mb-4 flex items-center gap-3">
         <div className="relative w-72">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <Input
             placeholder="搜索用例名称或模块..."
-            value={search}
-            onChange={(event) => {
-              setSearch(event.target.value);
-              setPage(1);
-            }}
+            value={searchInput}
+            onChange={(event) => setSearchInput(event.target.value)}
             className="pl-9"
           />
         </div>
@@ -772,9 +959,24 @@ export default function TestCasesPage() {
                     <td className="px-4 py-2.5">
                       <div className="text-sm font-medium text-slate-700">{item.name}</div>
                       <div className="mt-0.5 flex gap-1">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] ${
+                            item.kind === 'ui'
+                              ? 'bg-emerald-50 text-emerald-600'
+                              : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {item.kind === 'ui' ? 'UI' : '接口'}
+                        </span>
                         <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-600">
                           {item.mode === 'code' ? '代码模式' : 'AST'}
                         </span>
+                        {item.kind === 'ui' &&
+                          item.ui_config?.browsers?.length && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                              {item.ui_config.browsers.join('/')}
+                            </span>
+                          )}
                         {item.tags.map((tag) => (
                           <span key={tag} className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
                             {tag}
@@ -785,6 +987,21 @@ export default function TestCasesPage() {
                         <div className="mt-3 space-y-2 border-l-2 border-blue-100 pl-3">
                           {item.steps.length === 0 ? (
                             <p className="text-xs text-slate-400">暂未配置步骤</p>
+                          ) : item.kind === 'ui' ? (
+                            (item.steps as unknown as UiStep[]).map((step, index) => (
+                              <div key={index} className="flex items-center gap-2 text-xs">
+                                <GripVertical className="h-3 w-3 text-slate-300" />
+                                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-100 text-[10px] font-medium text-emerald-700">
+                                  {index + 1}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-500">
+                                  {step.action}
+                                </span>
+                                <span className="text-slate-600">
+                                  {describeUiStep(step, uiElements)}
+                                </span>
+                              </div>
+                            ))
                           ) : (
                             item.steps.map((step, index) => (
                               <div key={index} className="flex items-center gap-2 text-xs">
@@ -868,6 +1085,21 @@ export default function TestCasesPage() {
                           <Play className="h-3 w-3" />
                           执行
                         </button>
+                        {item.kind === 'ui' && (
+                          <button
+                            type="button"
+                            title="步骤试运行（不进排队）"
+                            onClick={() => {
+                              setDryRunCase(item);
+                              setDryRunResult(null);
+                              setDryRunEnvId(environments[0] ? String(environments[0].id) : '');
+                              setDryRunBrowser(item.ui_config?.browsers?.[0] ?? 'chromium');
+                            }}
+                            className="rounded p-1 text-slate-400 hover:bg-emerald-50 hover:text-emerald-600"
+                          >
+                            <Zap className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           title="编辑用例"
@@ -984,16 +1216,31 @@ export default function TestCasesPage() {
               </div>
             </div>
 
-            <div>
-              <label className="text-sm font-medium text-slate-700">编排模式</label>
-              <select
-                className="mt-1.5 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
-                value={mode}
-                onChange={(event) => setMode(event.target.value as 'ast' | 'code')}
-              >
-                <option value="ast">可视化步骤（JSON AST）</option>
-                <option value="code">代码模式（pytest）</option>
-              </select>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="text-sm font-medium text-slate-700">用例类型</label>
+                <select
+                  className="mt-1.5 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
+                  value={kind}
+                  onChange={(event) => setKind(event.target.value as 'api' | 'ui')}
+                >
+                  <option value="api">接口用例</option>
+                  <option value="ui">UI 用例（Playwright）</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-sm font-medium text-slate-700">编排模式</label>
+                <select
+                  className="mt-1.5 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
+                  value={mode}
+                  onChange={(event) => setMode(event.target.value as 'ast' | 'code')}
+                >
+                  <option value="ast">可视化步骤（JSON AST）</option>
+                  <option value="code">
+                    {kind === 'ui' ? '代码模式（pytest + playwright）' : '代码模式（pytest）'}
+                  </option>
+                </select>
+              </div>
             </div>
 
             <div className="rounded-md border border-slate-200 p-3">
@@ -1062,7 +1309,71 @@ export default function TestCasesPage() {
               )}
             </div>
 
-            {mode === 'ast' && (
+            {mode === 'ast' && kind === 'ui' && (
+              <div className="space-y-3">
+                <div className="rounded-md border border-slate-200 p-3">
+                  <p className="text-sm font-medium text-slate-700">浏览器矩阵</p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    同一用例在每个选中的浏览器各执行一次；执行时还可在运行选项中临时裁剪
+                  </p>
+                  <div className="mt-2 flex gap-5">
+                    {BROWSER_OPTIONS.map((option) => (
+                      <label
+                        key={option.value}
+                        className="flex items-center gap-1.5 text-xs text-slate-600"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={uiBrowsers.includes(option.value)}
+                          onChange={(event) =>
+                            setUiBrowsers((prev) =>
+                              event.target.checked
+                                ? [...prev, option.value]
+                                : prev.filter((item) => item !== option.value)
+                            )
+                          }
+                        />
+                        {option.label}
+                      </label>
+                    ))}
+                  </div>
+                  {uiBrowsers.length === 0 && (
+                    <p className="mt-1.5 text-[11px] text-amber-600">
+                      请至少选择一个浏览器，否则保存后不会执行
+                    </p>
+                  )}
+                </div>
+
+                <UiStepsEditor steps={uiSteps} onChange={setUiSteps} elements={uiElements} />
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs font-medium text-slate-600">
+                      UI 前置步骤（JSON 数组，可选）
+                    </label>
+                    <textarea
+                      className="mt-1 h-24 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                      placeholder='[{"action":"goto","path":"/login"}]'
+                      value={setupText}
+                      onChange={(event) => setSetupText(event.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium text-slate-600">
+                      UI 后置步骤（JSON 数组，可选）
+                    </label>
+                    <textarea
+                      className="mt-1 h-24 w-full rounded border border-slate-200 bg-white p-2 font-mono text-[11px] outline-none focus:border-blue-400"
+                      placeholder='[{"action":"screenshot","full_page":true}]'
+                      value={teardownText}
+                      onChange={(event) => setTeardownText(event.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {mode === 'ast' && kind === 'api' && (
             <div>
               <div className="mb-2 flex items-center justify-between">
                 <label className="text-sm font-medium text-slate-700">测试步骤</label>
@@ -1514,12 +1825,18 @@ export default function TestCasesPage() {
                 </label>
                 <textarea
                   className="mt-1.5 h-64 w-full rounded-md border border-slate-200 p-3 font-mono text-xs outline-none focus:border-blue-400"
-                  placeholder={'def test_health(api):\n    response = api.get("/api/v1/health/")\n    assert response.status_code == 200'}
+                  placeholder={
+                    kind === 'ui'
+                      ? 'def test_login_page():\n    # playwright 已在执行环境中安装，可直接使用 sync_api\n    ...'
+                      : 'def test_health(api):\n    response = api.get("/api/v1/health/")\n    assert response.status_code == 200'
+                  }
                   value={codeText}
                   onChange={(event) => setCodeText(event.target.value)}
                 />
                 <p className="mt-1 text-[11px] text-slate-400">
-                  可使用 api 客户端发起请求，支持直接编写断言逻辑。
+                  {kind === 'ui'
+                    ? '文件以 ui_code_case_<用例ID>.py 生成并被 pytest 收集；可直接使用 playwright.sync_api 编写浏览器操作与断言。'
+                    : '可使用 api 客户端发起请求，支持直接编写断言逻辑。'}
                 </p>
               </div>
             )}
@@ -1570,6 +1887,139 @@ export default function TestCasesPage() {
               </Button>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* 步骤试运行 */}
+      <Dialog
+        open={Boolean(dryRunCase)}
+        onOpenChange={(value) => {
+          if (!value) {
+            setDryRunCase(null);
+            setDryRunResult(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>步骤试运行</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-xs text-slate-500">
+              {dryRunCase?.name} · 同步执行整条 UI 步骤，逐步返回结果，不产生正式执行记录
+            </p>
+            <div className="flex items-end gap-2">
+              <div className="flex-1">
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  执行环境（可选）
+                </label>
+                <select
+                  value={dryRunEnvId}
+                  onChange={(event) => setDryRunEnvId(event.target.value)}
+                  className="h-9 w-full rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-600 outline-none focus:border-blue-400"
+                >
+                  <option value="">不指定（用用例/环境默认地址）</option>
+                  {environments.map((environment) => (
+                    <option key={environment.id} value={environment.id}>
+                      {environment.name} - {environment.label || environment.base_url}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">浏览器</label>
+                <select
+                  value={dryRunBrowser}
+                  onChange={(event) => setDryRunBrowser(event.target.value as BrowserName)}
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-600 outline-none focus:border-blue-400"
+                >
+                  {BROWSER_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <Button type="button" size="sm" onClick={handleDryRun} disabled={dryRunning}>
+                {dryRunning && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                {dryRunning ? '试运行中...' : '开始试运行'}
+              </Button>
+            </div>
+
+            {dryRunResult && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                  <StatusBadge variant={dryRunResult.passed ? 'success' : 'error'}>
+                    {dryRunResult.passed ? '通过' : '失败'}
+                  </StatusBadge>
+                  <span>浏览器：{dryRunResult.browser}</span>
+                  <span>耗时：{dryRunResult.elapsed_ms} ms</span>
+                  <span>步骤数：{dryRunResult.results.length}</span>
+                </div>
+                <div className="max-h-64 overflow-y-auto rounded-lg border border-slate-200">
+                  <table className="w-full">
+                    <thead>
+                      <tr className="border-b border-slate-100 bg-slate-50/60">
+                        <th className="px-3 py-2 text-left text-[11px] font-medium text-slate-500">#</th>
+                        <th className="px-3 py-2 text-left text-[11px] font-medium text-slate-500">步骤</th>
+                        <th className="px-3 py-2 text-left text-[11px] font-medium text-slate-500">结果</th>
+                        <th className="px-3 py-2 text-left text-[11px] font-medium text-slate-500">耗时</th>
+                        <th className="px-3 py-2 text-left text-[11px] font-medium text-slate-500">说明</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dryRunResult.results.map((item) => (
+                        <tr key={item.index} className="border-b border-slate-50 last:border-0">
+                          <td className="px-3 py-2 text-[11px] text-slate-400">{item.index}</td>
+                          <td className="px-3 py-2 text-[11px] text-slate-600">
+                            {item.name || item.action}
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                item.status === 'passed'
+                                  ? 'bg-emerald-50 text-emerald-600'
+                                  : 'bg-red-50 text-red-600'
+                              }`}
+                            >
+                              {item.status === 'passed' ? '通过' : '失败'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-[11px] text-slate-500">
+                            {item.duration_ms} ms
+                          </td>
+                          <td className="px-3 py-2 text-[11px] text-red-600">
+                            {item.message ? item.message.split('\n')[0] : ''}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {dryRunResult.screenshot && (
+                  <div className="rounded border border-slate-200 p-2">
+                    <div className="mb-1 text-[11px] text-slate-500">失败截图</div>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={dryRunResult.screenshot}
+                      alt="试运行失败截图"
+                      className="max-h-64 w-auto rounded border border-slate-100"
+                    />
+                  </div>
+                )}
+                {Object.keys(dryRunResult.variables).length > 0 && (
+                  <div className="rounded border border-slate-200 bg-slate-50/60 p-2 text-[11px] text-slate-500">
+                    提取变量：
+                    {Object.entries(dryRunResult.variables).map(([key, value]) => (
+                      <span key={key} className="ml-2 font-mono">
+                        {key}={String(value)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </DialogContent>
       </Dialog>
     </div>
